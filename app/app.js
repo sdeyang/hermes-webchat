@@ -2452,16 +2452,43 @@ function closeSidebar(){ sidebar.classList.remove('open'); overlay.classList.rem
 document.getElementById('menu').onclick = () => { const open = sidebar.classList.toggle('open'); overlay.classList.toggle('open',open); };
 overlay.onclick = closeSidebar;
 document.getElementById('settingsToggle').onclick = () => document.getElementById('keyrow').classList.toggle('open');
-document.addEventListener('keydown', e => { if(e.key==='Escape'){closeLightbox();closeSidebar();showAgentDialog(false);document.getElementById('keyrow').classList.remove('open');if(!msgSearchBar.hidden)setMsgSearchVisible(false);} });
+document.addEventListener('keydown', e => { if(e.key==='Escape'){closeLightbox();closeSidebar();showAgentDialog(false);showHelpDialog(false);document.getElementById('keyrow').classList.remove('open');if(!msgSearchBar.hidden)setMsgSearchVisible(false);} });
 // ui-polish-20261117: Ctrl/Cmd+K focuses the sidebar search (and opens the
 // drawer on mobile), so jumping between sessions needs no mouse.
+// ui-polish-20261117g: if the sidebar is collapsed (◧ / html.side-hidden),
+// ssearch is display:none and focus() silently no-ops — that looked like
+// "Ctrl+K does nothing". Un-hide first, then focus.
 document.addEventListener('keydown', e => {
   if((e.ctrlKey||e.metaKey) && (e.key==='k'||e.key==='K')){
     e.preventDefault();
     if(window.innerWidth<=760){sidebar.classList.add('open');overlay.classList.add('open');}
+    else if(document.documentElement.classList.contains('side-hidden')){
+      document.documentElement.classList.remove('side-hidden');
+      try{localStorage.setItem('hermes_side_hidden','0');}catch(err){}
+      const st=document.getElementById('sideToggle'); st.setAttribute('aria-expanded','true'); st.title='隐藏会话列表';
+    }
     const s=document.getElementById('ssearch'); s.focus(); s.select();
   }
 });
+// ui-polish-20261117g: Ctrl/Cmd+F opens the in-session search instead of the
+// browser's native find (which can't see our markdown-rendered bubbles well);
+// ? toggles the shortcut cheat sheet whenever the user isn't typing.
+document.addEventListener('keydown', e => {
+  if((e.ctrlKey||e.metaKey) && (e.key==='f'||e.key==='F')){
+    if(currentSid && authenticated){ e.preventDefault(); setMsgSearchVisible(true); }
+    return;
+  }
+  if(e.key==='?' && !e.ctrlKey && !e.metaKey && !e.altKey){
+    const t=e.target;
+    const typing = t && (t.tagName==='INPUT' || t.tagName==='TEXTAREA' || t.tagName==='SELECT' || t.isContentEditable);
+    if(!typing){ e.preventDefault(); showHelpDialog(helpOverlay.hidden); }
+  }
+});
+const helpOverlay=document.getElementById('helpOverlay');
+function showHelpDialog(show){ helpOverlay.hidden=!show; }
+document.getElementById('helpBtn').onclick=()=>showHelpDialog(helpOverlay.hidden);
+document.getElementById('helpClose').onclick=()=>showHelpDialog(false);
+helpOverlay.addEventListener('click',e=>{if(e.target===helpOverlay)showHelpDialog(false);});
 const originalOpenSession = openSession;
 openSession = async function(sid){ closeSidebar(); return originalOpenSession(sid); };
 function resizeComposer(){ input.style.height='48px'; input.style.height=Math.min(input.scrollHeight,180)+'px'; }

@@ -327,6 +327,15 @@
   /* desktop: no text reservation — the hovered delete button overlaps the title's right end */
   @media (hover:none) { .sitem .st, .sitem .sm { padding-right:58px; } } /* room for ✕ + 🗂 buttons */
   #confirmOverlay .confirm-dialog { width:min(420px,100%); }
+  /* ui-polish-20261117g: shortcut cheat sheet */
+  #helpOverlay .help-dialog { width:min(520px,100%); }
+  .keytable { width:100%; border-collapse:collapse; font-size:13px; }
+  .keytable td { padding:7px 6px; border-bottom:1px solid var(--border); vertical-align:top; }
+  .keytable tr:last-child td { border-bottom:none; }
+  .keytable td:first-child { white-space:nowrap; color:var(--text); }
+  .keytable td:last-child { color:var(--dim); }
+  kbd { display:inline-block; min-width:20px; text-align:center; padding:2px 7px; font-family:inherit; font-size:12px;
+        background:var(--card-bg); border:1px solid var(--border); border-bottom-width:2px; border-radius:6px; color:var(--text); }
   #confirmText { color:var(--confirm-text); font-size:14px; line-height:1.6; margin:0 0 16px; word-break:break-all; }
   .confirm-actions { display:flex; justify-content:flex-end; gap:10px; }
   #confirmOk { background:var(--danger); border:1px solid var(--danger); color:#fff; }
@@ -500,6 +509,7 @@
   <!-- 默认隐藏:多 Agent 关闭时(fetchAgents 确认目录只剩 default)它永远不会出现,避免刷新时闪现;开多 Agent 时 fetchAgents 成功后再显示 -->
   <div class="agent-switch" style="display:none"><span class="agent-label">Agent</span><select id="agentSelect" aria-label="切换 Hermes Agent"><option value="default">本机 Hermes</option></select><button id="manageAgents" class="ghost agent-manage" title="添加或管理 Agent" aria-label="管理 Agent">＋</button></div>
   <span id="status" role="status" aria-live="polite">就绪</span>
+  <button id="helpBtn" class="ghost" aria-label="快捷键说明" title="快捷键说明（?）">⌨</button>
   <button id="themeToggle" class="ghost" aria-label="切换深浅主题" title="切换深浅主题">🌗</button>
   <button id="msgSearchBtn" class="ghost" aria-label="在本会话中查找" title="在本会话中查找">🔍</button>
   <button id="exportChat" class="ghost" aria-label="导出当前会话为 Markdown" title="导出当前会话为 Markdown">⤓</button>
@@ -606,6 +616,23 @@
       <div class="form-actions"><span id="groupFormStatus" role="status"></span><button id="createGroup" type="button">创建分组</button></div>
     </form>
   </section>
+</div>
+<!-- ui-polish-20261117g: keyboard-shortcut cheat sheet (? / ⌨) -->
+<div id="helpOverlay" class="agent-overlay" hidden>
+  <div class="agent-dialog help-dialog">
+    <div class="dialog-heading"><h2>快捷键</h2><button id="helpClose" class="ghost" aria-label="关闭">✕</button></div>
+    <table class="keytable">
+      <tr><td><kbd>Ctrl</kbd>+<kbd>K</kbd></td><td>聚焦侧栏搜索（侧栏被隐藏时会自动展开；移动端打开抽屉）</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td>在当前会话内查找消息</td></tr>
+      <tr><td><kbd>Enter</kbd></td><td>发送（移动端除外，用发送按钮）</td></tr>
+      <tr><td><kbd>Shift</kbd>+<kbd>Enter</kbd></td><td>换行</td></tr>
+      <tr><td><kbd>↑</kbd> / <kbd>↓</kbd></td><td>输入框为空时：翻查最近发送的消息</td></tr>
+      <tr><td><kbd>↑</kbd> / <kbd>↓</kbd> + <kbd>Enter</kbd></td><td>在搜索框里：选择并打开会话</td></tr>
+      <tr><td><kbd>Esc</kbd></td><td>关闭搜索 / 灯箱 / 弹层 / 本说明</td></tr>
+      <tr><td><kbd>?</kbd></td><td>打开 / 关闭本说明</td></tr>
+    </table>
+    <p class="form-help">Mac 上用 ⌘ 代替 Ctrl。生成中按 Enter 发送会进入排队，当前回复结束后自动逐条发出。</p>
+  </div>
 </div>
 <div id="lightbox" class="lightbox" hidden><img alt=""></div>
 <script src="app/app.js"></script>
