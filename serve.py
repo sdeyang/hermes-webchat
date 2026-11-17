@@ -1492,11 +1492,19 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._proxy_api("DELETE")
         self._json(404, {"error": "not found"})
 
+    def do_PATCH(self):
+        # Session rename/pin (PATCH /api/sessions/{id}) — without this handler
+        # BaseHTTPRequestHandler answers 501 with its own HTML page.
+        p = urllib.parse.urlsplit(self.path).path
+        if p.startswith("/api/"):
+            return self._proxy_api("PATCH")
+        self._json(404, {"error": "not found"})
+
     def do_OPTIONS(self):
         # Same-origin UI should not need CORS, but explicit OPTIONS keeps WebView
         # and reverse-proxy deployments predictable without exposing wildcard CORS.
         self.send_response(204)
-        self.send_header("Allow", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Allow", "GET, POST, PATCH, DELETE, OPTIONS")
         self.end_headers()
 
     def log_message(self, fmt, *args):
