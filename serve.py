@@ -520,9 +520,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         super().send_header("X-Frame-Options", "DENY")
         super().send_header(
             "Content-Security-Policy",
+            # no 'unsafe-inline' for scripts: chat.html's inline scripts were
+            # extracted to app/boot.js + app/app.js (2026-11-17). style-src
+            # keeps 'unsafe-inline' for the <style> block + a handful of style=
+            # attributes; script injection is what this header must stop.
             "default-src 'self'; connect-src 'self'; img-src 'self' data: blob: http: https:; "
             "media-src 'self' data: blob: http: https:; style-src 'self' 'unsafe-inline'; "
-            "script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+            "script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
         )
 
     def send_header(self, keyword, value):
@@ -1350,17 +1354,17 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         except BrokenPipeError:
             pass
 
-    def _serve_vendor(self):
-        # Static assets under DIR/vendor only. translate_path confines to DIR,
-        # but keep an explicit vendor-root check so serve.py/.localdata can
+    def _serve_static(self, root_name: str, cache_control: str):
+        # Static assets under DIR/<root_name> only. translate_path confines to
+        # DIR, but keep an explicit root check so serve.py/.localdata can
         # never be reached through this route even if handlers are reordered.
         rel = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
         if ".." in rel or "\\" in rel:
             return self._json(404, {"error": "not found"})
         target = _canonical(os.path.join(DIR, rel.lstrip("/")))
-        vendor_root = _canonical(os.path.join(DIR, "vendor"))
+        root = _canonical(os.path.join(DIR, root_name))
         try:
-            inside = os.path.commonpath([target, vendor_root]) == vendor_root
+            inside = os.path.commonpath([target, root]) == root
         except ValueError:
             inside = False
         if not inside or not os.path.isfile(target):
@@ -1371,12 +1375,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         except OSError:
             return self._json(404, {"error": "not found"})
         ctype = mimetypes.guess_type(target)[0] or "application/octet-stream"
-        etag = '"' + hashlib.sha1(target.encode() + str(os.stat(target).st_mtime_ns).encode()).hexdigest()[:32] + '"'
+        # content-hash ETag: correct for both immutable vendor files and the
+        # frequently-edited app/*.js (page semantics: revalidate, cheap 304).
+        etag = '"' + hashlib.sha1(raw).hexdigest()[:32] + '"'
         if (self.headers.get("If-None-Match") or "").strip() == etag:
             self.send_response(304)
             self._no_store = False
             self.send_header("ETag", etag)
-            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+            self.send_header("Cache-Control", cache_control)
             self.end_headers()
             return
         encoded = False
@@ -1389,7 +1395,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if encoded:
             self.send_header("Content-Encoding", "gzip")
         self.send_header("ETag", etag)
-        self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        self.send_header("Cache-Control", cache_control)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         try:
@@ -1443,7 +1449,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             # on the wire) so mobile first paint stops re-downloading 1.5MB.
             if p.startswith("/chat/vendor/"):
                 self.path = p[len("/chat"):] + ("?" + parsed.query if parsed.query else "")
-            return self._serve_vendor()
+            return self._serve_static("vendor", "public, max-age=31536000, immutable")
+        if p.startswith("/app/") or p.startswith("/chat/app/"):
+            # Extracted page scripts (CSP: script-src 'self', no inline). The
+            # ETag is a content hash so edits propagate on the next revalidate.
+            if p.startswith("/chat/app/"):
+                self.path = p[len("/chat"):] + ("?" + parsed.query if parsed.query else "")
+            return self._serve_static("app", "no-cache")
         return self._json(404, {"error": "not found"})
 
     def do_POST(self):

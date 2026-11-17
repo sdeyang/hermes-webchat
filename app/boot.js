@@ -1,0 +1,1 @@
+/* sidebar-resize: 首帧前套用已保存的宽度/隐藏状态,避免闪烁 */try{var _sw=parseInt(localStorage.getItem('hermes_side_w')||'',10);if(_sw>=140&&_sw<=800)document.documentElement.style.setProperty('--side-w',_sw+'px');if(localStorage.getItem('hermes_side_hidden')==='1')document.documentElement.classList.add('side-hidden');}catch(e){}
