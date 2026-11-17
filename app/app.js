@@ -1253,6 +1253,11 @@ function sortSessions(items){
 const _historyItems = new Map();   // sid -> session meta snapshot
 const HISTORY_MAX = 30;
 let _histCollapsed = false;        // section collapse state for this visit only
+// Each group card shows at most this many recent members (pinned first); the
+// rest sit behind an inline "更早对话" expander. Expansion is per-visit (like
+// 历史对话): a refresh folds everything back.
+const GROUP_MAX = 4;
+const _groupExpanded = new Set();  // group ids the user expanded this visit
 function inTopWindow(sid){ return _lastSessionItems.some(s => s.id === sid); }
 function rememberHistorySession(meta){
   if (!meta || !meta.id || inTopWindow(meta.id)) { _historyItems.delete(meta.id); return; }
@@ -1260,7 +1265,7 @@ function rememberHistorySession(meta){
   while (_historyItems.size > HISTORY_MAX) _historyItems.delete(_historyItems.keys().next().value);
 }
 function forgetHistorySession(sid){ _historyItems.delete(sid); }
-function clearHistorySessions(){ _historyItems.clear(); }
+function clearHistorySessions(){ _historyItems.clear(); _groupExpanded.clear(); }
 // A session that climbed (or was re-listed) into the newest-50 window leaves
 // the history section — the window is authoritative. Returns the new size so
 // callers can fold the removal into their "did anything change" check.
@@ -1446,9 +1451,12 @@ function renderSessionList(items){
     slist.appendChild(pinSec);
   }
   // 1) grouped sections on top — a grouped session shows here even when it is
-  //    also a "history" session (that's exactly why history joins the pool)
+  //    also a "history" session (that's exactly why history joins the pool).
+  //    Each group shows at most GROUP_MAX recent members (pinned first); the
+  //    rest hide behind an inline "更早对话" expander (per-visit, like history).
+  //    No cap while searching — matches must not hide behind the fold.
   for (const g of groupData.groups) {
-    const members = pool.filter(s => groupOf(s.id) === g.id);
+    const members = sortSessions(pool.filter(s => groupOf(s.id) === g.id));
     const sec = document.createElement('div');
     sec.className = 'sgroup' + (g.collapsed ? ' collapsed' : '');
     const gh = makeGroupHeader('group', g.name, members.length, {groupId:g.id});
@@ -1459,7 +1467,24 @@ function renderSessionList(items){
     };
     const body = document.createElement('div');
     body.className = 'sgb';
-    for (const s of members) body.appendChild(makeSessionItem(s));
+    const cap = searchQuery ? members.length : GROUP_MAX;
+    const shown = members.slice(0, cap);
+    const rest = members.slice(cap);
+    for (const s of shown) body.appendChild(makeSessionItem(s));
+    if (rest.length) {
+      const more = document.createElement('button');
+      more.type = 'button';
+      more.className = 'gmore';
+      const expanded = _groupExpanded.has(g.id);
+      more.textContent = expanded ? '收起' : '更早对话 ' + rest.length + ' 条 ▾';
+      more.onclick = ev2 => {
+        ev2.stopPropagation();
+        if (_groupExpanded.has(g.id)) { _groupExpanded.delete(g.id); renderSessionList(_lastSessionItems); }
+        else { _groupExpanded.add(g.id); renderSessionList(_lastSessionItems); }
+      };
+      body.appendChild(more);
+      if (expanded) for (const s of rest) body.appendChild(makeSessionItem(s));
+    }
     sec.append(gh, body);
     slist.appendChild(sec);
   }

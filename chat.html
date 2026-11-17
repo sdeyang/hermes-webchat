@@ -160,6 +160,8 @@
   /* session groups (folders): each group is a bordered card; header strip is lighter */
   .sgroup { margin:8px 0 0; background:var(--card-bg); border:1px solid var(--border); border-radius:10px; overflow:hidden; }
   .sgroup .sgb { display:block; padding:3px 4px 5px; }
+  .sgb .gmore { display:block; width:100%; margin:2px 4px 0; padding:4px 8px; font-size:11px; background:transparent; border:1px dashed var(--border); border-radius:7px; color:var(--dim); cursor:pointer; }
+  .sgb .gmore:hover { color:var(--text); border-color:var(--accent-hi); }
   .sgroup.collapsed .sgb { display:none; }
   .sgroup.collapsed .sgh .arr { transform:rotate(-90deg); }
   .sgh { display:flex; align-items:center; gap:7px; padding:6px 9px; cursor:pointer;
