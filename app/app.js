@@ -808,6 +808,28 @@ msgSearchInput.addEventListener('keydown',e=>{
   }
 });
 
+// ---- ui-polish-20261117e: dark/light theme toggle --------------------------
+// boot.js already applied the saved (or system) theme pre-paint; this only
+// handles flipping it and keeping the vendored highlight.js palette in sync.
+function applyHljsTheme(){
+  const light=document.documentElement.dataset.theme==='light';
+  const d=document.getElementById('hljsDarkCss'), l=document.getElementById('hljsLightCss');
+  if(d) d.media = light ? 'not all' : 'all';
+  if(l) l.media = light ? 'all' : 'not all';
+}
+function setTheme(t){
+  document.documentElement.dataset.theme=t;
+  try{ localStorage.setItem('hermes_theme',t); }catch(e){}
+  applyHljsTheme();
+}
+document.getElementById('themeToggle').onclick = () => {
+  const cur=document.documentElement.dataset.theme==='light'?'light':'dark';
+  const next=cur==='light'?'dark':'light';
+  setTheme(next);
+  toast(next==='light'?'浅色主题':'深色主题');
+};
+applyHljsTheme();
+
 // ---- ui-polish-20261117b: export current session as Markdown (Obsidian 友好) ----
 document.getElementById('exportChat').onclick = async () => {
   if(!currentSid){ toast('没有打开的会话'); return; }
@@ -1880,14 +1902,31 @@ async function addFiles(files){
       dataUrl=await new Promise((res,rej)=>{const rd=new FileReader();rd.onload=()=>res(rd.result);rd.onerror=rej;rd.readAsDataURL(f);});
     }
     try {
-      const r=await fetch('/upload',{method:'POST',credentials:'same-origin',headers:{
-        'Content-Type':'application/octet-stream',
-        'X-Filename':encodeURIComponent(f.name||'attachment.bin'),
-        'X-Mime-Type':f.type||'application/octet-stream',
-        'X-Session-Id':currentSid||''
-      },body:f});
-      const j=await r.json();
-      if(!r.ok) throw new Error(j.error||('HTTP '+r.status));
+      // ui-polish-20261117e: XHR instead of fetch so we get upload progress
+      // events (fetch has none). Bytes go up exactly as-is — no compression.
+      const j=await new Promise((res,rej)=>{
+        const xhr=new XMLHttpRequest();
+        xhr.open('POST','/upload');
+        xhr.withCredentials=true;
+        xhr.setRequestHeader('Content-Type','application/octet-stream');
+        xhr.setRequestHeader('X-Filename',encodeURIComponent(f.name||'attachment.bin'));
+        xhr.setRequestHeader('X-Mime-Type',f.type||'application/octet-stream');
+        xhr.setRequestHeader('X-Session-Id',currentSid||'');
+        const label=(f.name||'粘贴文件');
+        xhr.upload.onprogress=(ev)=>{
+          if(!ev.lengthComputable)return;
+          const pct=Math.round(ev.loaded/ev.total*100);
+          if(pct<100) setStatus('⬆ '+label+' '+pct+'%');
+        };
+        xhr.onload=()=>{
+          let parsed=null; try{ parsed=JSON.parse(xhr.responseText); }catch(e){}
+          if(xhr.status>=200&&xhr.status<300&&parsed) res(parsed);
+          else rej(new Error((parsed&&parsed.error)||('HTTP '+xhr.status)));
+        };
+        xhr.onerror=()=>rej(new Error('网络错误'));
+        xhr.onabort=()=>rej(new Error('已取消'));
+        xhr.send(f);
+      });
       attachments.push({
         id:j.id,name:j.filename,size:j.size,mime:j.mime,path:j.path,url:j.media_url,
         isImage,isAudio,isVideo,dataUrl,
