@@ -1343,13 +1343,13 @@ function makeGroupHeader(kind, name, count, opts){
   gh.className = 'sgh';
   gh.title = '点击折叠 / 展开';
   gh.innerHTML = '<span class="arr">▾</span><span class="gname">' + esc(name) + '</span>'
-    + '<span class="gcount">' + count + '</span>'
     + (opts.groupId ? '<span class="gact">'
         + '<button type="button" class="gnew" title="在此分组内新建对话">＋</button>'
         + '<button type="button" class="gup" title="上移分组">▲</button>'
         + '<button type="button" class="gdown" title="下移分组">▼</button>'
         + '<button type="button" class="gren" title="重命名分组">✎</button>'
-        + '<button type="button" class="gdel" title="删除分组（不删除会话）">✕</button></span>' : '');
+        + '<button type="button" class="gdel" title="删除分组（不删除会话）">✕</button></span>' : '')
+    + '<span class="gcount">' + count + '</span>';
   if (opts.groupId) {
     const gid = opts.groupId;
     gh.querySelector('.gnew').onclick = ev => { ev.stopPropagation(); newSessionInGroup(gid); };
