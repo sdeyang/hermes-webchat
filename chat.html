@@ -113,6 +113,7 @@
     --sgh-bg:#2f2f30; --sgh-hover:#37373a;
     --group-all-a:#123a56; --group-all-b:#16476a;
     --group-hist-a:#7a5c1e; --group-hist-b:#33290f; --group-hist-c:#42361a;
+    --group-pin-b:#3a2f14; --group-pin-c:#4a3c1c; --group-pin-t:#1e1e1e;
     --queue-bg:#2b2a22; --queue-border:#6a5f3a; --queue-text:#d7ba7d;
     --link:#8ab4f8; --gold:#e0a458; --welcome-mark:#66b7ec;
     --confirm-text:#e8e8e8;
@@ -184,6 +185,11 @@
   .sgroup-hist .sgh { background:var(--group-hist-b); }
   .sgroup-hist .sgh:hover { background:var(--group-hist-c); }
   .sgroup-hist .gcount { background:var(--group-hist-a); }
+  /* pinned card: every 📌 session, always the topmost section of the sidebar */
+  .sgroup-pin { border-color:var(--gold); }
+  .sgroup-pin .sgh { background:var(--group-pin-b); }
+  .sgroup-pin .sgh:hover { background:var(--group-pin-c); }
+  .sgroup-pin .gcount { background:var(--gold); color:var(--group-pin-t); }
   .gname-input { font-size:12px; padding:2px 6px; border-radius:6px; background:var(--bg); color:var(--text); border:1px solid var(--accent-hi); width:120px; }
   .smv { position:absolute; top:5px; right:34px; display:inline-block; padding:2px 6px; font-size:11px; line-height:1.4; background:var(--card-bg); border:1px solid var(--border); border-radius:7px; color:var(--dim); cursor:pointer; z-index:2; opacity:0; pointer-events:none; transition:opacity .15s; }
   .sitem:hover .smv, .sitem:focus-within .smv { opacity:1; pointer-events:auto; }
@@ -483,6 +489,7 @@
     --sgh-bg:#e9e9ec; --sgh-hover:#dcdcdf;
     --group-all-a:#cfe5f5; --group-all-b:#e3f0fa;
     --group-hist-a:#e3d3a0; --group-hist-b:#f3eed9; --group-hist-c:#ece2c2;
+    --group-pin-b:#f7ecd2; --group-pin-c:#f0e2bf; --group-pin-t:#fdfdfd;
     --queue-bg:#fbf6e8; --queue-border:#c9b878; --queue-text:#6f5613;
     --link:#0b57d0; --gold:#8a6d1a; --welcome-mark:#0a84ff;
     --confirm-text:#222222;

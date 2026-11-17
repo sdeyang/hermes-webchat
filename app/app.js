@@ -1426,6 +1426,25 @@ function renderSessionList(items){
     hist = hist.filter(localMatch);
   }
   const pool = hist.length ? items.concat(hist) : items;
+  // 0) "置顶对话" — every 📌 session, always the TOPMOST card. Double-display is
+  //    deliberate (same rule as grouped sessions): a pin still appears in 所有对话
+  //    and in its own group; this card only lifts it to the top.
+  const pinned = pool.filter(s => s.pinned);
+  if (pinned.length) {
+    const pinSec = document.createElement('div');
+    const pinCollapsed = localStorage.getItem('hermes_pin_collapsed') === '1';
+    pinSec.className = 'sgroup sgroup-pin' + (pinCollapsed ? ' collapsed' : '');
+    const pinH = makeGroupHeader('pin', '置顶对话', pinned.length);
+    pinH.onclick = () => {
+      pinSec.classList.toggle('collapsed');
+      localStorage.setItem('hermes_pin_collapsed', pinSec.classList.contains('collapsed') ? '1' : '0');
+    };
+    const pinB = document.createElement('div');
+    pinB.className = 'sgb';
+    for (const s of pinned) pinB.appendChild(makeSessionItem(s));
+    pinSec.append(pinH, pinB);
+    slist.appendChild(pinSec);
+  }
   // 1) grouped sections on top — a grouped session shows here even when it is
   //    also a "history" session (that's exactly why history joins the pool)
   for (const g of groupData.groups) {
