@@ -292,7 +292,7 @@ async function login(){
 document.getElementById('savekey').onclick = () => login().then(ok=>{if(ok)initApp();}).catch(e=>addNote('登录失败: '+e.message));
 logoutBtn.onclick = async () => {
   try{await fetch('/auth/logout',{method:'POST'});}catch(e){}
-  stopSessionListPoll(); clearMessageCache();   // no cached transcripts for a logged-out tab
+  stopSessionListPoll(); stopTailPoll(); clearMessageCache();   // no cached transcripts for a logged-out tab
   clearHistorySessions();   // 历史对话 is a per-visit concept; re-login starts clean
   detachStream(); ++viewEpoch; authenticated=false; currentSid=''; chat.innerHTML=''; slist.innerHTML=''; hideCtx();showWelcome(true);
   await authStatus(); document.getElementById('keyrow').classList.add('open'); setStatus('已退出');
@@ -1220,8 +1220,137 @@ function startSessionListPoll(){
 }
 function stopSessionListPoll(){ if(_listPollTimer){ clearInterval(_listPollTimer); _listPollTimer = null; } }
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && authenticated && !streaming && !compactionInProgress) { pollSessionList(); }
+  if (!document.hidden && authenticated && !streaming && !compactionInProgress) { pollSessionList(); pollOpenSessionTail(); }
 });
+
+// ---- open-session live tail ----
+// Turns that land in the OPEN session from anywhere else (another tab, the
+// desktop app, Telegram, cron, direct API calls) have no durable-stream job
+// this page subscribed to, and pollSessionList only refreshes the sidebar +
+// IndexedDB cache — the open transcript never repainted. This poll closes the
+// gap: every TAIL_POLL_MS it checks the open session's message_count, pulls
+// the delta, and appends only rows newer than what is on screen. If another
+// tab started a gateway job on the same session, join that stream instead.
+let _tailTimer = null;
+const TAIL_POLL_MS = 10000;
+let _tailMc = null;      // last message_count seen for the open session
+let _tailMaxId = 0;      // newest row id currently painted in the open view
+let _tailBusy = false;
+let _tailSuppressUntil = 0; // after a stream this tab painted itself, the DB may
+                            // lag the bubbles; don't let the tail re-append them
+function dayKeyOf(ts){ if(!ts)return ''; const d=new Date(ts*1000); return d.getFullYear()+'-'+d.getMonth()+'-'+d.getDate(); }
+let _lastDayKey = '';    // day divider state of the CURRENT view (tail appends)
+function tailBaseline(rows){ _tailMaxId = (rows && rows.length) ? (Number(rows[rows.length-1].id)||0) : 0; _tailMc = null; _lastDayKey = ''; }
+// After a stream this tab watched ends, the persisted rows match the bubbles
+// already on screen — re-baseline WITHOUT appending (no duplicate bubbles).
+function tailResyncAfterStream(sid){
+  if(!sid) return;
+  _tailBusy=true;
+  _tailSuppressUntil=Date.now()+15000;   // the just-painted rows may not be in the DB yet
+  const apply=(r)=>{ if(r && sid===currentSid){ _tailMaxId=(Number(r.rows[r.rows.length-1]&&r.rows[r.rows.length-1].id)||0); _tailMc=null; } };
+  syncSessionCache(sid,false).then(apply).catch(()=>{
+    setTimeout(()=>{ syncSessionCache(sid,false).then(apply).catch(()=>{
+      // double failure: never append blindly (that would duplicate this
+      // turn's own rows); suppress the tail until the session is reopened
+      if(sid===currentSid){ _tailMc=null; _tailMaxId=Number.MAX_SAFE_INTEGER; }
+    }).finally(()=>{ _tailBusy=false; }); }, 2000);
+  }).catch(()=>{ _tailBusy=false; });
+  // the assistant row may still be settling in the DB when the stream ends;
+  // re-apply once more before the suppression window closes so _tailMaxId
+  // doesn't freeze on the user row (that would duplicate the assistant row
+  // on the NEXT external turn).
+  setTimeout(()=>{ syncSessionCache(sid,false).then(apply).catch(()=>{}); }, 6000);
+}
+function rawContentOf(m){
+  if(typeof m.content==='string') return m.content;
+  if(Array.isArray(m.content)) return m.content.map(x=>x.type==='text'?x.text:(x.type==='image_url'?'[screenshot]':JSON.stringify(x))).join('\n');
+  return m.content==null?'':JSON.stringify(m.content);
+}
+async function paintTailRows(sid, rows, epoch){
+  chat.querySelector('.welcome')?.remove();
+  const rawRows = rows.map(rawContentOf);
+  const allIds=[];
+  for(const raw of rawRows) for(const id of attachmentIds(raw)) if(!allIds.includes(id)) allIds.push(id);
+  const attMap = allIds.length ? await fetchAttachmentMap(allIds).catch(()=>({})) : {};
+  for(let ri=0; ri<rows.length; ri++){
+    if(epoch!==viewEpoch || sid!==currentSid) return;
+    const m=rows[ri], raw0=rawRows[ri];
+    const dk=dayKeyOf(m.timestamp);
+    if(dk && dk!==_lastDayKey){
+      _lastDayKey=dk;
+      const sep=document.createElement('div'); sep.className='day-sep';
+      sep.textContent=new Date(m.timestamp*1000).toLocaleDateString('zh-CN',{year:'numeric',month:'long',day:'numeric'});
+      chat.appendChild(sep);
+    }
+    if(m.role==='user'){
+      const ids=attachmentIds(raw0);
+      const oldUrls=[];
+      let raw=raw0.replace(/\[图片 (uploads\/[^\s\]]+)\]/g,(mm,u)=>{oldUrls.push(u);return '';});
+      const clean=cleanStoredUserText(raw);
+      let html=clean?md(clean):'';
+      for(const u of oldUrls) html+='<img class="attach" src="'+esc(u).replace(/"/g,'&quot;')+'">';
+      for(const id of ids) html+=attachmentHtml(attMap[id]);
+      addMsg('user',html||'（附件）',null,null,m.timestamp);
+      const t=Number(m.timestamp||0); if(t>1e12) window.__lastLoadedUserTime=t/1000; else if(t) window.__lastLoadedUserTime=t;
+    }else if(m.role==='assistant'){
+      const tools=(m.tool_calls||[]).map(t=>t.function?t.function.name:'?');
+      const content=typeof m.content==='string'?m.content:'';
+      if(content||tools.length){
+        const msgEl=addMsg('assistant',applyFileButtons(md(content),content)||'(工具调用)',tools,null,m.timestamp);
+        bindFileButtons(msgEl);
+        if(m.reasoning) makeThinkBox(msgEl,m.reasoning,true);
+      }
+    }
+  }
+}
+async function pollOpenSessionTail(){
+  if(!authenticated || !currentSid || _tailBusy || streaming || compactionInProgress || document.hidden) return;
+  _tailBusy=true;
+  const sid=currentSid, epoch=viewEpoch, agent=currentAgent;
+  try{
+    // a gateway job for this session started elsewhere → join its live stream
+    if(!activeJob){
+      try{
+        const r=await api('/local/streams/active?agent='+encodeURIComponent(agent)+'&sid='+encodeURIComponent(sid));
+        if(epoch===viewEpoch && agent===currentAgent && sid===currentSid && r.job && !streaming && !activeJob){
+          const lastHistoryUser=Number(window.__lastLoadedUserTime||0);
+          const submittedAt=Number(r.job.created||0);
+          chat.querySelector('.welcome')?.remove();
+          attachStream(r.job.id, epoch, !(lastHistoryUser>submittedAt-3));
+          return;
+        }
+      }catch(e){ /* gateway route hiccup; the count path below still works */ }
+    }
+    const d=await api('/api/sessions/'+encodeURIComponent(sid));
+    if(epoch!==viewEpoch || sid!==currentSid || agent!==currentAgent) return;
+    const mc=Number((d.session&&d.session.message_count)||0);
+    if(_tailMc==null){ _tailMc=mc; return; }   // first sight of this session: baseline only
+    if(mc===_tailMc) return;
+    if(Date.now()<_tailSuppressUntil) return;  // rows from a stream this tab painted may still be settling
+    let r;
+    if(_idbBroken){
+      const d2=await api('/api/sessions/'+encodeURIComponent(sid)+'/messages?order=latest&limit='+CACHE_PAGE);
+      r={ rows:d2.data||[], changed:true };
+    }else{
+      r=await syncSessionCache(sid,false,mc);
+    }
+    if(epoch!==viewEpoch || sid!==currentSid || !r) return;
+    _tailMc=mc;
+    const fresh=(r.rows||[]).filter(x=>(Number(x.id)||0)>_tailMaxId);
+    if(fresh.length){
+      const stick=atBottom();
+      await paintTailRows(sid,fresh,epoch);
+      if(epoch===viewEpoch && sid===currentSid){
+        _tailMaxId=Number(fresh[fresh.length-1].id)||_tailMaxId;
+        if(stick) chat.scrollTop=chat.scrollHeight;
+        refreshContextUsage({silent:true});
+      }
+    }
+  }catch(e){ /* transient; next tick retries */ }
+  finally{ _tailBusy=false; }
+}
+function startTailPoll(){ if(_tailTimer) clearInterval(_tailTimer); _tailTimer=setInterval(pollOpenSessionTail, TAIL_POLL_MS); }
+function stopTailPoll(){ if(_tailTimer){ clearInterval(_tailTimer); _tailTimer=null; } }
 
 // ---- sessions & groups ----
 let groupData = {groups: [], assign: {}};
@@ -1852,10 +1981,12 @@ async function openSession(sid){
     updateLoadEarlierBtn();
     if(!rendered) renderLoadedRows(sid, rows, epoch);
     if(epoch!==viewEpoch)return;
+    tailBaseline(rows);   // live-tail starts from the newest row now on screen
   }catch(e){if(epoch===viewEpoch)addNote('加载历史失败: '+e.message);}
   if(epoch!==viewEpoch)return;
   loadSessions();
   await resumeActiveJob(epoch);
+  if(epoch===viewEpoch && sid===currentSid && !streaming) pollOpenSessionTail();  // baseline mc immediately
 }
 // ui-polish-20261117f: "load earlier" for sessions beyond one page. The first
 // page is the NEWEST CACHE_PAGE rows; keyset paging (after_id is incompatible
@@ -1978,12 +2109,14 @@ function renderLoadedRows(sid, rows, epoch){
     // aborts mid-flight exactly like the old whole-loop guard did.
     const PAINT_CHUNK=40;
     let lastDay='';
+    _lastDayKey='';   // per-view divider state; tail appends continue from here
     const dayKey=ts=>{ if(!ts)return ''; const d=new Date(ts*1000); return d.getFullYear()+'-'+d.getMonth()+'-'+d.getDate(); };
     const paintOne=(ri)=>{
       const m=rows[ri], raw0=rawRows[ri];
       const dk=dayKey(m.timestamp);
       if(dk && dk!==lastDay){
         lastDay=dk;
+        _lastDayKey=dk;   // tail appends later must not redraw today's divider
         const sep=document.createElement('div');sep.className='day-sep';
         sep.textContent=new Date(m.timestamp*1000).toLocaleDateString('zh-CN',{year:'numeric',month:'long',day:'numeric'});
         chat.appendChild(sep);
@@ -2334,6 +2467,7 @@ async function attachStream(jobId, epoch, restoreUser=false){
     if(isCurrentRun){
       renderer.update(streamText,true);toolNote.remove();
       detachStream();refreshContextUsage({silent:true});loadSessions();
+      tailResyncAfterStream(sid);   // live-tail: skip rows this stream already painted
       flushQueue();   // ui-polish-20261117d: auto-send anything queued for this session
     }
     if(isCurrentRun)
@@ -2813,6 +2947,7 @@ async function initApp(){
     await loadSessions();await openSession(currentSid);if(!streaming)setStatus('就绪');
     queueHydrate();   // ui-polish-20261117f: restore queued messages from a previous tab
     startSessionListPoll();   // login confirmed → keep sidebar + message cache live
+    startTailPoll();          // keep the OPEN transcript live for turns from other surfaces
   }catch(e){setStatus('连接失败');addNote('无法连接本机 Hermes API：'+e.message+'（检查本机 API 是否在 '+location.hostname+' 的网关后可用）');}
   finally{initBusy=false;}
 }
