@@ -568,6 +568,20 @@ function fmtTime(ts){
   const d = new Date(ts*1000);
   return d.toLocaleDateString('zh-CN',{month:'short',day:'numeric'}) + ' ' + d.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
 }
+// ui-polish-20261117c: relative time for sidebar rows — "刚刚/5 分钟前/今天 14:32"
+function fmtAgo(ts){
+  if(!ts) return '';
+  const d=new Date(ts*1000), now=new Date();
+  const diff=(now-d)/1000;
+  if(diff<60) return '刚刚';
+  if(diff<3600) return Math.floor(diff/60)+' 分钟前';
+  const sameDay=d.toDateString()===now.toDateString();
+  const hm=d.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
+  if(sameDay) return '今天 '+hm;
+  const y=new Date(now.getTime()-86400000);
+  if(d.toDateString()===y.toDateString()) return '昨天 '+hm;
+  return fmtTime(ts);
+}
 
 async function api(path, opts={}){
   const h = Object.assign({}, opts.headers||{});
@@ -1093,7 +1107,7 @@ function makeSessionItem(s){
     + '<button class="spin' + (s.pinned ? ' on' : '') + '" type="button" title="' + (s.pinned?'取消置顶':'置顶') + '" aria-label="置顶会话">📌</button>'
     + '<button class="srn" type="button" title="重命名会话" aria-label="重命名会话">✎</button>'
     + '<div class="st">' + esc(title.slice(0,40)) + '</div><div class="sm">'
-    + (s.source==='api_server'?'网页':'telegram') + ' · ' + (s.message_count||0) + ' 条 · ' + fmtTime(s.last_active) + '</div>';
+    + (s.source==='api_server'?'网页':'telegram') + ' · ' + (s.message_count||0) + ' 条 · <span title="'+esc(fmtTime(s.last_active))+'">'+fmtAgo(s.last_active)+'</span></div>';
   el.onclick = () => openSession(s.id);
   // stopPropagation is load-bearing: without it the item's own onclick opens the session.
   el.querySelector('.sdel').onclick = ev => { ev.stopPropagation(); askDeleteSession(s.id, title); };
@@ -1214,7 +1228,7 @@ async function newSessionInGroup(gid){
 }
 function renderSessionList(items){
   slist.innerHTML = '';
-  let hist = Array.from(_historyItems.values()).sort((a,b)=>(b.last_active||0)-(a.last_active||0));
+  let hist = sortSessions(Array.from(_historyItems.values()));
   if (searchQuery) {
     // live typing: filter the in-memory snapshot instantly; server results overlay async
     const ql = searchQuery.toLowerCase();
@@ -1344,9 +1358,26 @@ function runSearch(){
     .catch(e => { if (seq !== searchSeq || searchQuery !== q) return; addNote('搜索失败：' + e.message); });
 }
 ssearch.oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, 250); };
+// ui-polish-20261117c: ↑/↓ in the search box walks the sidebar results, Enter opens
+// the highlighted one. Focus ring only — the list rebuilds on every keystroke, so the
+// index resets whenever the list is re-rendered.
+let _navIdx = -1;
+function sidebarNav(delta){
+  const items = Array.from(slist.querySelectorAll('.sitem'));
+  if(!items.length) return;
+  _navIdx = Math.max(0, Math.min(_navIdx + delta, items.length - 1));
+  items.forEach((el,i)=>el.classList.toggle('kbd-sel', i===_navIdx));
+  items[_navIdx].scrollIntoView({block:'nearest'});
+}
 ssearch.onkeydown = e => {
   if (e.key === 'Escape') { e.preventDefault(); if (searchQuery || ssearch.value) { ssearch.value=''; runSearch(); } else ssearch.blur(); }
-  if (e.key === 'Enter') { clearTimeout(searchTimer); runSearch(); }
+  if (e.key === 'Enter') {
+    const sel = slist.querySelector('.sitem.kbd-sel');
+    if (sel && _navIdx >= 0) { e.preventDefault(); sel.click(); ssearch.value=''; runSearch(); }
+    else { clearTimeout(searchTimer); runSearch(); }
+  }
+  if (e.key === 'ArrowDown') { e.preventDefault(); sidebarNav(1); }
+  if (e.key === 'ArrowUp') { e.preventDefault(); sidebarNav(-1); }
 };
 sclear.onclick = () => { ssearch.value = ''; runSearch(); ssearch.focus(); };
 
@@ -1513,7 +1544,7 @@ async function doDeleteSession(sid){
     // land on the next live web session (or a fresh one) so the page is usable again
     try {
       const d = await api('/api/sessions');
-      const entries = (d.data||[]).filter(x=>x.source==='api_server').sort((a,b)=>(b.last_active||0)-(a.last_active||0));
+      const entries = sortSessions((d.data||[]).filter(x=>x.source==='api_server'));
       let next = entries[0] && entries[0].id;
       if (!next){ const r = await api('/api/sessions',{method:'POST',body:'{}'}); next = r.session.id; }
       currentSid = next;
@@ -1929,6 +1960,7 @@ async function send(){
   if(text==='/compact'){input.value='';compactSession(true).catch(e=>addNote('压缩失败: '+e.message));return;}
 
   submitting=true; // Guard the entire asynchronous preparation, not just POST.
+  rememberSend(text);
   const wasEditing=editingMsgEl; clearEditResend();  // ui-polish-20261117
   input.value=''; resizeComposer();
   if(currentSid){try{localStorage.removeItem(draftKey(currentSid));}catch(e){}}  // ui-polish-20261117
@@ -2199,8 +2231,34 @@ const isMobile = () => window.matchMedia('(max-width:760px)').matches;
   },250);});
 })();
 
+// ---- ui-polish-20261117c: input history (↑/↓ recall own sent messages) ----
+const _sendHistory = [];      // newest last; per page, capped
+let _histIdx = -1;            // -1 = not browsing; else index from newest
+function rememberSend(text){
+  if(!text) return;
+  if(_sendHistory[_sendHistory.length-1] !== text) _sendHistory.push(text);
+  if(_sendHistory.length > 100) _sendHistory.shift();
+  _histIdx = -1;
+}
 input.addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !isMobile()) { e.preventDefault(); send(); }
+  // ↑ on an empty box (or already browsing) walks back through sent messages;
+  // ↓ walks forward. Never hijack ↑ inside multi-line edits.
+  if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.isComposing && !e.ctrlKey && !e.metaKey) {
+    const browsing = _histIdx >= 0;
+    const emptyish = !input.value.trim() || browsing;
+    const caretTop = input.selectionStart === 0 && input.selectionEnd === 0;
+    if (e.key === 'ArrowUp' && _sendHistory.length && emptyish && (browsing || caretTop || input.value.split('\n').length === 1)) {
+      e.preventDefault();
+      _histIdx = Math.min(_histIdx + 1, _sendHistory.length - 1);
+      input.value = _sendHistory[_sendHistory.length - 1 - _histIdx]; resizeComposer();
+    } else if (e.key === 'ArrowDown' && browsing) {
+      e.preventDefault();
+      _histIdx--;
+      input.value = _histIdx >= 0 ? _sendHistory[_sendHistory.length - 1 - _histIdx] : '';
+      resizeComposer();
+    }
+  }
 });
 
 // Agent connection management. API credentials are saved only on the gateway.
@@ -2239,7 +2297,7 @@ async function switchAgent(agent){
   try{
     const d=await api('/api/sessions');
     if(currentAgent!==agent)return;
-    const entries=(d.data||[]).filter(s=>s.source==='api_server').sort((a,b)=>(b.last_active||0)-(a.last_active||0));
+    const entries=sortSessions((d.data||[]).filter(s=>s.source==='api_server'));
     if(!entries.some(s=>s.id===currentSid))currentSid=entries[0]?.id||'';
     if(!currentSid){const r=await api('/api/sessions',{method:'POST',body:'{}'});currentSid=r.session.id;}
     await openSession(currentSid);
@@ -2308,7 +2366,7 @@ async function initApp(){
     await fetchAgents();
     if(!currentSid){
       const d=await api('/api/sessions');
-      const mine=(d.data||[]).filter(s=>s.source==='api_server').sort((a,b)=>(b.last_active||0)-(a.last_active||0));
+      const mine=sortSessions((d.data||[]).filter(s=>s.source==='api_server'));
       currentSid=mine.length?mine[0].id:'';
     }
     if(!currentSid){const d=await api('/api/sessions',{method:'POST',body:'{}'});currentSid=d.session.id;}
