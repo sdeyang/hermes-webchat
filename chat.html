@@ -374,9 +374,30 @@
   #editHint { max-width:900px; margin:0 auto 6px; font-size:11.5px; color:#8ab4f8; display:flex; gap:8px; align-items:center; }
   #editHint[hidden] { display:none; }
   #editHint button { min-height:24px; padding:2px 8px; font-size:11px; }
-</style>
+
+  /* ui-polish-20261117b: pin/rename buttons, pinned marker, day separators,
+    export button, highlight.js palette tweaks for our code blocks. */
+  .spin, .srn { position:absolute; display:inline-block; padding:2px 6px; font-size:11px; line-height:1.4; background:#1e1e1f; border:1px solid var(--border); border-radius:7px; color:var(--dim); cursor:pointer; z-index:2; opacity:0; pointer-events:none; transition:opacity .15s; }
+  .spin { top:5px; right:62px; }
+  .srn { top:5px; right:90px; }
+  .sitem:hover .spin, .sitem:hover .srn, .sitem:focus-within .spin, .sitem:focus-within .srn { opacity:1; pointer-events:auto; }
+  .spin:hover, .srn:hover { color:#3794ff; border-color:#3794ff; }
+  .spin.on { opacity:1 !important; pointer-events:auto !important; color:#e0a458; }
+  .sitem.pinned .st::before { content:'📌 '; font-size:10px; }
+  @media (hover:none) { .spin, .srn { opacity:1; pointer-events:auto; } .sitem .st, .sitem .sm { padding-right:118px; } }
+  .st-input { width:calc(100% - 120px); font-size:12.5px; font-weight:600; padding:2px 6px; border-radius:6px; background:var(--bg); color:var(--text); border:1px solid #3794ff; }
+  .day-sep { text-align:center; font-size:11px; color:var(--dim); margin:14px 0 8px; position:relative; }
+  .day-sep::before, .day-sep::after { content:''; position:absolute; top:50%; width:calc(50% - 64px); height:1px; background:var(--border-soft,#343438); }
+  .day-sep::before { left:0; } .day-sep::after { right:0; }
+  #exportChat { font-size:15px; }
+  #chat pre code.hljs { background:transparent; padding:0; }
+  #chat pre { background:#26262a; }
+  </style>
 <link rel="stylesheet" href="vendor/katex/katex.min.css">
+<link rel="stylesheet" href="vendor/highlight/atom-one-dark.min.css">
 <script src="vendor/katex/katex.min.js"></script>
+<script src="vendor/highlight/highlight.min.js"></script>
+<link rel="icon" href="app/favicon.svg" type="image/svg+xml">
 <script src="app/boot.js"></script>
 </head>
 <body>
@@ -387,6 +408,7 @@
   <!-- 默认隐藏:多 Agent 关闭时(fetchAgents 确认目录只剩 default)它永远不会出现,避免刷新时闪现;开多 Agent 时 fetchAgents 成功后再显示 -->
   <div class="agent-switch" style="display:none"><span class="agent-label">Agent</span><select id="agentSelect" aria-label="切换 Hermes Agent"><option value="default">本机 Hermes</option></select><button id="manageAgents" class="ghost agent-manage" title="添加或管理 Agent" aria-label="管理 Agent">＋</button></div>
   <span id="status" role="status" aria-live="polite">就绪</span>
+  <button id="exportChat" class="ghost" aria-label="导出当前会话为 Markdown" title="导出当前会话为 Markdown">⤓</button>
   <button id="settingsToggle" class="ghost" aria-label="连接与安全设置" title="连接与安全设置">⚙<span id="effortBadge" class="effort-badge"></span></button>
   <div id="keyrow">
     <input id="apikey" type="password" autocomplete="off" placeholder="访问口令（仅登录时使用，不保存于浏览器）">

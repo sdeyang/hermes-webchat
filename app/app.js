@@ -345,7 +345,14 @@ function renderMathSpans(text, blocks, hold, streaming){
 function md(text, opts){
   text=String(text??'').replace(/\r\n/g,'\n');
   const blocks=[]; const hold=html=>{const id=blocks.length;blocks.push(html);return 'ZZBLOCK'+id+'ZZ';};
-  text=text.replace(/```([^\n`]*)\n([\s\S]*?)(?:```|$)/g,(_,lang,code)=>hold('<div class="code-head"><span>'+esc(lang.trim()||'代码')+'</span><button class="copy-code" type="button">复制</button></div><pre><code>'+esc(code)+'</code></pre>'));
+  text=text.replace(/```([^\n`]*)\n([\s\S]*?)(?:```|$)/g,(_,lang,code)=>{
+    // ui-polish-20261117b: emit class="language-x" so vendored highlight.js can
+    // color the block; unknown/absent lang stays plain (no hljs guess mode, which
+    // mangles Chinese prose blocks).
+    const l=String(lang||'').trim().toLowerCase().replace(/[^a-z0-9+#._-]/g,'');
+    const cls=(l && typeof hljs!=='undefined' && hljs.getLanguage(l))?' class="language-'+l+'"':'';
+    return hold('<div class="code-head"><span>'+esc((lang||'').trim()||'代码')+'</span><button class="copy-code" type="button">复制</button></div><pre><code'+cls+'>'+esc(code)+'</code></pre>');
+  });
   // Stash inline code before math so `$x$` inside `code` stays literal.
   text=text.replace(/`([^`\n]+)`/g,(_,code)=>hold('<code>'+esc(code)+'</code>'));
   text=renderMathSpans(text, blocks, hold, !!(opts&&opts.streaming));
@@ -507,6 +514,9 @@ async function bindFileButtons(root){
 
 function bindRendered(root){
   root.querySelectorAll('.copy-code').forEach(b=>b.onclick=()=>{const code=b.parentElement.nextElementSibling?.textContent||'';navigator.clipboard?.writeText(code).then(()=>{b.textContent='已复制';setTimeout(()=>b.textContent='复制',1200)});});
+  // ui-polish-20261117b: syntax highlight only explicit language-tagged blocks
+  // (highlight.js vendored; guard for load failure / old cache pages).
+  if(typeof hljs!=='undefined') root.querySelectorAll('pre code[class*="language-"]').forEach(el=>{ try{hljs.highlightElement(el);}catch(e){} });
   bindFileButtons(root);
 }
 function renderBody(el,text,opts){ el.innerHTML=applyFileButtons(md(text,opts),text); bindRendered(el); }
@@ -527,25 +537,31 @@ function makeStreamRenderer(body){
   body.innerHTML='';
   const stable=document.createElement('div'), tail=document.createElement('div');
   stable.className='stream-stable'; tail.className='stream-tail'; body.append(stable,tail);
-  let committed=0;
+  let committed=0, raf=0, pendingText='';
   function appendChunk(text){
     if(!text)return;
     const chunk=document.createElement('div'); chunk.className='stream-stable';
     renderBody(chunk,text); stable.appendChild(chunk);
   }
   return {
+    // ui-polish-20261117b: rAF coalescing — at 60 tok/s this was re-parsing the
+    // live tail 60x/s (md()+KaTeX scan each time); cap it at one paint/frame.
     update(text,force=false){
-      const stick=atBottom();
-      const all=String(text||'');
-      let cut=force?all.length:safeMarkdownCut(all,committed);
-      if(cut<committed) cut=committed;
-      if(cut>committed){ appendChunk(all.slice(committed,cut)); committed=cut; }
-      const rest=all.slice(committed);
-      if(force && rest){ appendChunk(rest); committed=all.length; tail.innerHTML=''; }
-      else renderBody(tail,rest,{streaming:true});
-      if(stick) chat.scrollTop=chat.scrollHeight;
+      if(force){ doUpdate(text,true); return; }
+      pendingText=text;
+      if(!raf) raf=requestAnimationFrame(()=>{ raf=0; doUpdate(pendingText,false); });
     }
   };
+  function doUpdate(all,force){
+    const stick=atBottom();
+    let cut=force?all.length:safeMarkdownCut(all,committed);
+    if(cut<committed) cut=committed;
+    if(cut>committed){ appendChunk(all.slice(committed,cut)); committed=cut; }
+    const rest=all.slice(committed);
+    if(force && rest){ appendChunk(rest); committed=all.length; tail.innerHTML=''; }
+    else renderBody(tail,rest,{streaming:true});
+    if(stick) chat.scrollTop=chat.scrollHeight;
+  }
 }
 function fmtTime(ts){
   if(!ts) return '';
@@ -655,6 +671,28 @@ function attachMsgActions(d, body, who){
     const ed=document.createElement('button'); ed.className='ma'; ed.type='button'; ed.textContent='✎'; ed.title='编辑重发（原消息保留）';
     ed.onclick=()=>startEditResend(d,body);
     bar.appendChild(ed);
+  }else{
+    // ui-polish-20261117b: regenerate = re-send the last user message before
+    // this bubble (history preserved; the old answer stays in the transcript).
+    const rg=document.createElement('button'); rg.className='ma'; rg.type='button'; rg.textContent='↻'; rg.title='重新生成（重发上一条我的消息）';
+    rg.onclick=()=>{
+      if(streaming||compactionInProgress){toast('正在运行，先停止再重新生成');return;}
+      let el=d.previousElementSibling, text='';
+      while(el){
+        if(el.classList&&el.classList.contains('user')){ text=(el.querySelector('.body')?.innerText||'').trim(); break; }
+        el=el.previousElementSibling;
+      }
+      if(!text){toast('找不到可重发的消息');return;}
+      if(input.value.trim()){
+        if(!(window.__replaceDraftArmed && Date.now()-window.__replaceDraftArmed<3000)){
+          window.__replaceDraftArmed=Date.now();
+          toast('输入框有草稿 — 再点一次 ↻ 将覆盖草稿');
+          return;
+        }
+      }
+      input.value=text; resizeComposer(); send();
+    };
+    bar.appendChild(rg);
   }
   d.appendChild(bar);
 }
@@ -667,6 +705,48 @@ chat.addEventListener('scroll',updateScrollBtn,{passive:true});
 // re-check on DOM changes too, not just scroll events
 new MutationObserver(updateScrollBtn).observe(chat,{childList:true,subtree:true,characterData:true});
 scrollBtn.onclick=()=>{chat.scrollTo({top:chat.scrollHeight,behavior:'smooth'});};
+
+// ---- ui-polish-20261117b: export current session as Markdown (Obsidian 友好) ----
+document.getElementById('exportChat').onclick = async () => {
+  if(!currentSid){ toast('没有打开的会话'); return; }
+  const btn=document.getElementById('exportChat'); btn.disabled=true;
+  try{
+    // pull the FULL transcript straight from the API (not the IndexedDB page,
+    // which caps at 500 rows): page forward with order=oldest until exhausted.
+    let rows=[], off=0;
+    for(;;){
+      const d=await api('/api/sessions/'+encodeURIComponent(currentSid)+'/messages?order=oldest&offset='+off+'&limit=500');
+      const page=d.data||[]; rows=rows.concat(page);
+      if(page.length<500)break; off+=page.length;
+      if(rows.length>=5000)break;   // safety cap
+    }
+    const meta=await api('/api/sessions/'+encodeURIComponent(currentSid)).catch(()=>({session:{}}));
+    const s=meta.session||{};
+    const title=s.title||s.preview||currentSid;
+    let out='# '+title+'\n\n> Hermes 会话导出 · '+new Date().toLocaleString('zh-CN')
+      +' · 模型 '+(s.model||'?')+' · '+rows.length+' 条\n\n';
+    let lastDay='';
+    const dayKey=ts=>{ if(!ts)return ''; const d=new Date(ts*1000); return d.getFullYear()+'-'+d.getMonth()+'-'+d.getDate(); };
+    for(const m of rows){
+      const dk=dayKey(m.timestamp);
+      if(dk&&dk!==lastDay){ lastDay=dk; out+='\n---\n\n## '+new Date(m.timestamp*1000).toLocaleDateString('zh-CN',{year:'numeric',month:'long',day:'numeric'})+'\n\n'; }
+      const raw=typeof m.content==='string'?m.content:(Array.isArray(m.content)?m.content.map(x=>x.type==='text'?x.text:'[附件]').join('\n'):'');
+      const t=m.timestamp?new Date(m.timestamp*1000).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}):'';
+      if(m.role==='user') out+='**🧑 用户**'+(t?' `'+t+'`':'')+'\n\n'+raw.trim()+'\n\n';
+      else if(m.role==='assistant'){
+        const tools=(m.tool_calls||[]).map(x=>x.function?x.function.name:'?');
+        out+='**🤖 Hermes**'+(t?' `'+t+'`':'')+'\n\n'+(raw.trim()||'*(仅工具调用)*')+'\n\n';
+        if(tools.length) out+='<details><summary>🔧 工具调用 '+tools.length+' 次</summary>\n\n'+tools.map(n=>'- '+n).join('\n')+'\n\n</details>\n\n';
+      }
+    }
+    const fname=(title.replace(/[\\/:*?"<>|]/g,'_').slice(0,60)||'hermes-session')+'.md';
+    const blob=new Blob([out],{type:'text/markdown;charset=utf-8'});
+    const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=fname;
+    a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),5000);
+    toast('已导出 '+fname);
+  }catch(e){ addNote('导出失败：'+e.message); }
+  finally{ btn.disabled=false; }
+};
 
 // ---- ui-polish-20261117: image lightbox ----
 const lightbox=document.getElementById('lightbox');
@@ -915,7 +995,7 @@ async function pollSessionList(){
     const agent = currentAgent;
     const d = await api('/api/sessions');
     if (agent !== currentAgent) return;
-    const items = (d.data||[]).slice().sort((a,b)=>(b.last_active||0)-(a.last_active||0)).slice(0, SIDEBAR_MAX_SESSIONS);
+    const items = sortSessions(d.data||[]).slice(0, SIDEBAR_MAX_SESSIONS);
     const histSizeBefore = _historyItems.size;
     const changed = items.length !== _lastSessionItems.length
       || items.some((s,i) => { const o=_lastSessionItems[i]; return !o || o.id!==s.id || (o.message_count||0)!==(s.message_count||0); });
@@ -958,6 +1038,11 @@ function groupOf(sid){
   return groupData.groups.some(g => g.id === gid) ? gid : '';
 }
 let _lastSessionItems = [];   // newest sidebar snapshot; search filters over it
+// ui-polish-20261117b: pinned sessions sort to the top of the sidebar (and are
+// guaranteed to survive the newest-50 slice — the API back-fills them anyway).
+function sortSessions(items){
+  return items.slice().sort((a,b)=>(b.pinned?1:0)-(a.pinned?1:0) || (b.last_active||0)-(a.last_active||0));
+}
 // ---- 历史对话: conversations the user OPENED this page-session that fall
 // outside the newest-50 sidebar window (opened from search / an old link).
 // Deliberately in-memory only: a page refresh wipes it, so after reload the
@@ -986,10 +1071,9 @@ async function loadSessions(){
   try {
     const results = await Promise.all([api('/api/sessions'), fetchGroups()]);
     if (agent !== currentAgent) return;
-    // Sidebar shows the newest 50 only (the API back-fills pins past the
-    // window, so the returned page can exceed 50 — truncate after sorting).
-    const items = (results[0].data||[]).slice().sort((a,b)=>(b.last_active||0)-(a.last_active||0))
-      .slice(0, SIDEBAR_MAX_SESSIONS);
+    // Sidebar shows the newest 50 only, pinned first (the API back-fills pins
+    // past the window, so the returned page can exceed 50 — truncate after sorting).
+    const items = sortSessions(results[0].data||[]).slice(0, SIDEBAR_MAX_SESSIONS);
     _lastSessionItems = items;
     pruneHistoryIntoWindow(items);
     if (searchQuery) renderSearchResults();   // keep search view authoritative over the list
@@ -999,16 +1083,50 @@ async function loadSessions(){
 }
 function makeSessionItem(s){
   const el = document.createElement('div');
-  el.className = 'sitem' + (s.id === currentSid ? ' active' : '');
+  el.className = 'sitem' + (s.id === currentSid ? ' active' : '') + (s.pinned ? ' pinned' : '');
   const title = s.title || s.preview || s.id;
   el.innerHTML = '<button class="sdel" type="button" title="删除会话" aria-label="删除会话">✕</button>'
     + '<button class="smv" type="button" title="移动到分组" aria-label="移动到分组">🗂</button>'
+    // ui-polish-20261117b: pin + rename (PATCH /api/sessions/{id} fields
+    // title/pinned — probe-verified 2026-11-17; list back-fills pinned past the
+    // recency window, and we sort pinned first below).
+    + '<button class="spin' + (s.pinned ? ' on' : '') + '" type="button" title="' + (s.pinned?'取消置顶':'置顶') + '" aria-label="置顶会话">📌</button>'
+    + '<button class="srn" type="button" title="重命名会话" aria-label="重命名会话">✎</button>'
     + '<div class="st">' + esc(title.slice(0,40)) + '</div><div class="sm">'
     + (s.source==='api_server'?'网页':'telegram') + ' · ' + (s.message_count||0) + ' 条 · ' + fmtTime(s.last_active) + '</div>';
   el.onclick = () => openSession(s.id);
   // stopPropagation is load-bearing: without it the item's own onclick opens the session.
   el.querySelector('.sdel').onclick = ev => { ev.stopPropagation(); askDeleteSession(s.id, title); };
   el.querySelector('.smv').onclick = ev => { ev.stopPropagation(); openMoveDialog(s.id, title); };
+  el.querySelector('.spin').onclick = ev => {
+    ev.stopPropagation();
+    const btn=ev.currentTarget; btn.disabled=true;
+    api('/api/sessions/'+encodeURIComponent(s.id), {method:'PATCH', body:JSON.stringify({pinned:!s.pinned})})
+      .then(()=>{ s.pinned=!s.pinned; loadSessions(); toast(s.pinned?'已置顶':'已取消置顶'); })
+      .catch(e=>{ addNote('置顶失败：'+e.message); })
+      .finally(()=>{ btn.disabled=false; });
+  };
+  el.querySelector('.srn').onclick = ev => {
+    ev.stopPropagation();
+    const st=el.querySelector('.st');
+    if(st.tagName==='INPUT')return;
+    const inp=document.createElement('input'); inp.className='st-input'; inp.value=s.title||''; inp.maxLength=120;
+    inp.placeholder=title.slice(0,40);
+    st.replaceWith(inp); inp.focus(); inp.select();
+    let done=false;
+    const commit=save=>{
+      if(done)return; done=true;
+      const v=inp.value.trim();
+      if(save && v && v!==(s.title||''))
+        api('/api/sessions/'+encodeURIComponent(s.id), {method:'PATCH', body:JSON.stringify({title:v})})
+          .then(()=>{ s.title=v; loadSessions(); toast('已重命名'); })
+          .catch(e=>{ addNote('重命名失败：'+e.message); loadSessions(); });
+      else loadSessions();
+    };
+    inp.onclick = ev2 => ev2.stopPropagation();
+    inp.onkeydown = ev2 => { ev2.stopPropagation(); if(ev2.key==='Enter')commit(true); if(ev2.key==='Escape')commit(false); };
+    inp.onblur = () => commit(true);
+  };
   return el;
 }
 function makeGroupHeader(kind, name, count, opts){
@@ -1486,8 +1604,23 @@ function renderLoadedRows(sid, rows, epoch){
     localSessionState(sid).catch(()=>({}))
   ]).then(([attMap,st])=>{
     if(!alive())return;
-    for(let ri=0;ri<rows.length;ri++){
+    // ui-polish-20261117b: date dividers between days + chunked paint. A
+    // 400-message session used to run 400 synchronous md()+KaTeX passes in one
+    // tick (visible jank on open); yielding every PAINT_CHUNK rows keeps the
+    // main thread responsive. `alive()` re-checked per chunk so a newer paint
+    // aborts mid-flight exactly like the old whole-loop guard did.
+    const PAINT_CHUNK=40;
+    let lastDay='';
+    const dayKey=ts=>{ if(!ts)return ''; const d=new Date(ts*1000); return d.getFullYear()+'-'+d.getMonth()+'-'+d.getDate(); };
+    const paintOne=(ri)=>{
       const m=rows[ri], raw0=rawRows[ri];
+      const dk=dayKey(m.timestamp);
+      if(dk && dk!==lastDay){
+        lastDay=dk;
+        const sep=document.createElement('div');sep.className='day-sep';
+        sep.textContent=new Date(m.timestamp*1000).toLocaleDateString('zh-CN',{year:'numeric',month:'long',day:'numeric'});
+        chat.appendChild(sep);
+      }
       if(m.role==='user'){
         const ids=attachmentIds(raw0);
         const oldUrls=[];
@@ -1506,17 +1639,29 @@ function renderLoadedRows(sid, rows, epoch){
           if(m.reasoning) makeThinkBox(msgEl,m.reasoning,true);
         }
       }
-    }
-    if(st&&st.compacted_from) addNote('🗜️ 此会话由 '+String(st.compacted_from).slice(0,12)+'… 的压缩摘要接力；摘要会在下一条真实消息中自动注入一次。');
-    if(ctxState.promptTokens==null&&rows.length){
-      ctxState.promptTokens=Math.max(512,Math.round(estimateTokenWeight(rawRows.join('\n'))+512));
-      ctxState.exactPrompt=false;
-      renderCtx();
-    }
-    if(!rows.length) showWelcome();
-    chat.scrollTop = chat.scrollHeight;   // open a session pinned to the latest
-    const lastAssistant=rows.slice().reverse().find(m=>m.role==='assistant'&&typeof m.content==='string'&&m.content);
-    if(lastAssistant) seedOutputEstimate(lastAssistant.content);
+    };
+    const paintAll=async()=>{
+      for(let ri=0;ri<rows.length;ri++){
+        if(!alive())return;
+        paintOne(ri);
+        if((ri+1)%PAINT_CHUNK===0 && ri+1<rows.length){
+          chat.scrollTop=chat.scrollHeight;
+          await new Promise(r=>requestAnimationFrame(r));   // yield the main thread
+        }
+      }
+      if(!alive())return;
+      if(st&&st.compacted_from) addNote('🗜️ 此会话由 '+String(st.compacted_from).slice(0,12)+'… 的压缩摘要接力；摘要会在下一条真实消息中自动注入一次。');
+      if(ctxState.promptTokens==null&&rows.length){
+        ctxState.promptTokens=Math.max(512,Math.round(estimateTokenWeight(rawRows.join('\n'))+512));
+        ctxState.exactPrompt=false;
+        renderCtx();
+      }
+      if(!rows.length) showWelcome();
+      chat.scrollTop = chat.scrollHeight;   // open a session pinned to the latest
+      const lastAssistant=rows.slice().reverse().find(m=>m.role==='assistant'&&typeof m.content==='string'&&m.content);
+      if(lastAssistant) seedOutputEstimate(lastAssistant.content);
+    };
+    return paintAll();
   });
   return pending;
 }
