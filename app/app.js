@@ -720,6 +720,94 @@ chat.addEventListener('scroll',updateScrollBtn,{passive:true});
 new MutationObserver(updateScrollBtn).observe(chat,{childList:true,subtree:true,characterData:true});
 scrollBtn.onclick=()=>{chat.scrollTo({top:chat.scrollHeight,behavior:'smooth'});};
 
+// ---- ui-polish-20261117d: send queue (Enter while a run is in flight) ----
+// Items live in memory only, keyed by session; flushed one-at-a-time when that
+// session's run ends. Attachments ride along because they're already uploaded
+// to the gateway (path exists) — no compression anywhere in this path.
+const _sendQueue = [];   // {sid, text, atts}
+const QUEUE_MAX = 10;
+function enqueueSend(text){
+  if(_sendQueue.filter(q=>q.sid===currentSid).length >= QUEUE_MAX){
+    toast('排队已满（'+QUEUE_MAX+' 条）'); return;
+  }
+  if(!text && !attachments.length) return;
+  _sendQueue.push({sid:currentSid, text, atts:attachments.slice()});
+  input.value=''; resizeComposer();
+  attachments.forEach(a=>{if(a.previewUrl)URL.revokeObjectURL(a.previewUrl);});
+  attachments=[]; renderAttachments();
+  if(currentSid){try{localStorage.removeItem(draftKey(currentSid));}catch(e){}}
+  renderQueueStrip();
+  toast('已排队 · 本轮结束自动发送');
+}
+function renderQueueStrip(){
+  const strip=document.getElementById('queueStrip');
+  const mine=_sendQueue.map((q,i)=>({q,i})).filter(x=>x.q.sid===currentSid);
+  if(!mine.length){ strip.hidden=true; strip.innerHTML=''; return; }
+  strip.hidden=false; strip.innerHTML='';
+  for(const {q,i} of mine){
+    const row=document.createElement('div'); row.className='qi';
+    const preview=(q.text||'').slice(0,60)||(q.atts.length?'（附件）':'');
+    row.innerHTML='<span>⏳</span><span class="t">'+esc(preview)+'</span>';
+    const x=document.createElement('span'); x.className='x'; x.textContent='✕'; x.title='移出队列';
+    x.onclick=()=>{ _sendQueue.splice(i,1); renderQueueStrip(); };
+    row.appendChild(x); strip.appendChild(row);
+  }
+}
+function flushQueue(){
+  // called when a run for the CURRENT session just ended; send() re-guards
+  // streaming/submitting itself, so a racing resume just re-queues once.
+  const idx=_sendQueue.findIndex(q=>q.sid===currentSid);
+  if(idx<0) return;
+  const [item]=_sendQueue.splice(idx,1);
+  renderQueueStrip();
+  input.value=item.text||''; resizeComposer();
+  attachments=item.atts||[]; renderAttachments();
+  send().catch(()=>{});
+}
+
+// ---- ui-polish-20261117d: in-session message search ----
+const msgSearchBar=document.getElementById('msgSearchBar');
+const msgSearchInput=document.getElementById('msgSearchInput');
+const msgSearchCount=document.getElementById('msgSearchCount');
+function setMsgSearchVisible(show){
+  msgSearchBar.hidden=!show;
+  if(show){ msgSearchInput.focus(); msgSearchInput.select(); }
+  else { msgSearchInput.value=''; clearMsgFilter(); }
+}
+function clearMsgFilter(){
+  chat.querySelectorAll('.msg').forEach(el=>{ el.style.display=''; el.querySelectorAll('mark.ms-hit').forEach(m=>m.replaceWith(m.textContent)); });
+  chat.querySelectorAll('.day-sep').forEach(el=>el.style.display='');
+  msgSearchCount.textContent='';
+}
+function applyMsgFilter(){
+  const q=msgSearchInput.value.trim().toLowerCase();
+  if(!q){ clearMsgFilter(); return; }
+  let hits=0, first=null;
+  chat.querySelectorAll('.msg').forEach(el=>{
+    const ok=(el.innerText||'').toLowerCase().includes(q);
+    el.style.display=ok?'':'none';
+    if(ok){ hits++; if(!first) first=el; }
+  });
+  // hide day separators that now sit above a hidden run? keep them — simpler,
+  // and they still label the visible groups.
+  msgSearchCount.textContent=hits?hits+' 条':'无结果';
+  if(first) first.scrollIntoView({block:'center'});
+}
+document.getElementById('msgSearchBtn').onclick=()=>setMsgSearchVisible(msgSearchBar.hidden);
+document.getElementById('msgSearchClose').onclick=()=>setMsgSearchVisible(false);
+msgSearchInput.addEventListener('input',applyMsgFilter);
+msgSearchInput.addEventListener('keydown',e=>{
+  if(e.key==='Escape'){ e.preventDefault(); setMsgSearchVisible(false); }
+  if(e.key==='Enter'){ e.preventDefault();
+    const vis=Array.from(chat.querySelectorAll('.msg')).filter(el=>el.style.display!=='none');
+    if(!vis.length) return;
+    const cur=vis.findIndex(el=>el.classList.contains('ms-focus'));
+    vis.forEach(el=>el.classList.remove('ms-focus'));
+    const next=vis[(cur+1)%vis.length]||vis[0];
+    next.classList.add('ms-focus'); next.scrollIntoView({block:'center'});
+  }
+});
+
 // ---- ui-polish-20261117b: export current session as Markdown (Obsidian 友好) ----
 document.getElementById('exportChat').onclick = async () => {
   if(!currentSid){ toast('没有打开的会话'); return; }
@@ -737,6 +825,29 @@ document.getElementById('exportChat').onclick = async () => {
     const meta=await api('/api/sessions/'+encodeURIComponent(currentSid)).catch(()=>({session:{}}));
     const s=meta.session||{};
     const title=s.title||s.preview||currentSid;
+    // ui-polish-20261117d: embed images as base64 data URIs — originals, byte for
+    // byte (user rule: never compress images). Skipped for non-images and >8MB.
+    const imgIds=[];
+    for(const m of rows){
+      const raw=typeof m.content==='string'?m.content:(Array.isArray(m.content)?m.content.map(x=>x.type==='text'?x.text:'').join('\n'):'');
+      for(const id of attachmentIds(raw)) if(!imgIds.includes(id)) imgIds.push(id);
+    }
+    const attMap=imgIds.length?await fetchAttachmentMap(imgIds).catch(()=>({})):{};
+    const imgCache={};
+    async function embedImg(id){
+      const a=attMap[id]; if(!a||!String(a.mime||'').startsWith('image/')) return null;
+      if((a.size||0)>8*1024*1024) return '![图片过大未嵌入: '+a.filename+']';
+      if(imgCache[id]) return imgCache[id];
+      try{
+        const resp=await fetch(a.media_url||('/media/'+encodeURIComponent(id)),{credentials:'same-origin'});
+        if(!resp.ok) return null;
+        const buf=await resp.arrayBuffer();
+        let b64=''; const bytes=new Uint8Array(buf);
+        for(let i=0;i<bytes.length;i+=0x8000) b64+=String.fromCharCode.apply(null,bytes.subarray(i,i+0x8000));
+        imgCache[id]='![图片]('+'data:'+a.mime+';base64,'+btoa(b64)+')';
+        return imgCache[id];
+      }catch(e){ return null; }
+    }
     let out='# '+title+'\n\n> Hermes 会话导出 · '+new Date().toLocaleString('zh-CN')
       +' · 模型 '+(s.model||'?')+' · '+rows.length+' 条\n\n';
     let lastDay='';
@@ -746,7 +857,15 @@ document.getElementById('exportChat').onclick = async () => {
       if(dk&&dk!==lastDay){ lastDay=dk; out+='\n---\n\n## '+new Date(m.timestamp*1000).toLocaleDateString('zh-CN',{year:'numeric',month:'long',day:'numeric'})+'\n\n'; }
       const raw=typeof m.content==='string'?m.content:(Array.isArray(m.content)?m.content.map(x=>x.type==='text'?x.text:'[附件]').join('\n'):'');
       const t=m.timestamp?new Date(m.timestamp*1000).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}):'';
-      if(m.role==='user') out+='**🧑 用户**'+(t?' `'+t+'`':'')+'\n\n'+raw.trim()+'\n\n';
+      if(m.role==='user'){
+        let body=raw.trim();
+        for(const id of attachmentIds(raw)){
+          const emb=await embedImg(id);
+          const repl=emb||('[图片附件: '+(attMap[id]?.filename||id)+']');
+          body=body.replace(new RegExp('\\[hermes-attachment:'+id+'\\]\\n?\\[[^\\]]*\\][^\\n]*','g'),repl);
+        }
+        out+='**🧑 用户**'+(t?' `'+t+'`':'')+'\n\n'+body+'\n\n';
+      }
       else if(m.role==='assistant'){
         const tools=(m.tool_calls||[]).map(x=>x.function?x.function.name:'?');
         out+='**🤖 Hermes**'+(t?' `'+t+'`':'')+'\n\n'+(raw.trim()||'*(仅工具调用)*')+'\n\n';
@@ -1574,6 +1693,8 @@ async function openSession(sid){
   swapDraft(prevSid,sid);
   localStorage.setItem(agentSessionKey(currentAgent),sid);
   chat.innerHTML='';
+  renderQueueStrip();   // ui-polish-20261117d: queue strip is per-session
+  setMsgSearchVisible(false);
   if(!restoreCtxState(sid)) resetCtx();
   refreshContextUsage({silent:true});
   try{
@@ -1944,6 +2065,7 @@ async function attachStream(jobId, epoch, restoreUser=false){
     if(isCurrentRun){
       renderer.update(streamText,true);toolNote.remove();
       detachStream();refreshContextUsage({silent:true});loadSessions();
+      flushQueue();   // ui-polish-20261117d: auto-send anything queued for this session
     }
     if(isCurrentRun)
       flashTitle(done?'✅ 回复完成':'⏹ 运行结束');
@@ -1954,7 +2076,13 @@ async function send(){
   const text=input.value.trim();
   if(!text&&!attachments.length)return;
   if(!authenticated){setStatus('⚠ 请先登录');document.getElementById('keyrow').classList.add('open');return;}
-  if(streaming||compactionInProgress||submitting)return;
+  if(streaming||compactionInProgress||submitting){
+    // ui-polish-20261117d: while a run is in flight, Enter queues the message
+    // (per session, in-memory) instead of dropping it; flushed automatically
+    // when that run ends.
+    enqueueSend(text);
+    return;
+  }
   if(text==='/new'){input.value='';newSession().catch(e=>addNote(e.message));return;}
   if(text==='/status'){input.value='';showStatus().catch(e=>addNote(e.message));return;}
   if(text==='/compact'){input.value='';compactSession(true).catch(e=>addNote('压缩失败: '+e.message));return;}
@@ -2084,7 +2212,7 @@ function closeSidebar(){ sidebar.classList.remove('open'); overlay.classList.rem
 document.getElementById('menu').onclick = () => { const open = sidebar.classList.toggle('open'); overlay.classList.toggle('open',open); };
 overlay.onclick = closeSidebar;
 document.getElementById('settingsToggle').onclick = () => document.getElementById('keyrow').classList.toggle('open');
-document.addEventListener('keydown', e => { if(e.key==='Escape'){closeLightbox();closeSidebar();showAgentDialog(false);document.getElementById('keyrow').classList.remove('open');} });
+document.addEventListener('keydown', e => { if(e.key==='Escape'){closeLightbox();closeSidebar();showAgentDialog(false);document.getElementById('keyrow').classList.remove('open');if(!msgSearchBar.hidden)setMsgSearchVisible(false);} });
 // ui-polish-20261117: Ctrl/Cmd+K focuses the sidebar search (and opens the
 // drawer on mobile), so jumping between sessions needs no mouse.
 document.addEventListener('keydown', e => {
