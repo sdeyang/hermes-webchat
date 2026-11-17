@@ -166,15 +166,20 @@
   .sgroup.collapsed .sgh .arr { transform:rotate(-90deg); }
   .sgh { display:flex; align-items:center; gap:7px; padding:6px 9px; cursor:pointer;
          color:var(--text); font-size:12px; font-weight:600; user-select:none;
-         background:var(--sgh-bg); border-bottom:1px solid var(--border); }
+         background:var(--sgh-bg); border-bottom:1px solid var(--border); position:relative; }
   .sgroup.collapsed .sgh { border-bottom-color:transparent; }
-  .sgh:hover { background:var(--hover3); }
+  .sgh:hover { background:var(--sgh-hover); }
   .sgh .arr { font-size:10px; transition:transform .15s; width:12px; }
   .sgh .gname { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1 1 auto; }
   .sgh .gcount { font-size:10.5px; background:var(--border); border-radius:8px; padding:1px 7px; }
-  .sgh .gact { display:flex; gap:2px; opacity:0; transition:opacity .15s; }
-  .sgh:hover .gact, .sgh:focus-within .gact { opacity:1; }
-  @media (hover:none) { .sgh .gact { opacity:1; } }
+  /* group action buttons (user rule 2026-11-18): hidden = zero layout footprint
+     (name uses the full row); shown = an opaque block overlapping the name,
+     same pattern as the session-row .sdel/.smv buttons. */
+  .sgh .gact { position:absolute; right:38px; top:50%; transform:translateY(-50%);
+         display:flex; gap:2px; opacity:0; pointer-events:none; transition:opacity .15s;
+         background:var(--panel-solid); border:1px solid var(--border); border-radius:8px; padding:1px 3px; }
+  .sgh:hover .gact, .sgh:focus-within .gact { opacity:1; pointer-events:auto; }
+  @media (hover:none) { .sgh .gact { opacity:1; pointer-events:auto; } .sgh .gname { padding-right:130px; } }
   .sgh .gact button { min-height:0; padding:2px 6px; font-size:11px; background:transparent; border:1px solid transparent; border-radius:6px; color:var(--dim); cursor:pointer; }
   .sgh .gact button:hover { color:var(--text); border-color:var(--border); }
   .sgh .gact .gdel:hover, .sgh .gact button.danger { color:var(--danger); border-color:var(--danger); }
