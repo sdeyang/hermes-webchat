@@ -60,7 +60,7 @@
   #statusbar { max-width:860px; margin:0 auto; font-size:12px; color:var(--dim); }
   #statusbar:empty { display:none; }
   #attrow:empty { display:none; }
-  #attrow:not(:empty) + .row { margin-top:8px; }
+  #attrow:not(:empty) ~ .row { margin-top:8px; } /* ui-polish-20261117: ~ not + (editHint now sits between them) */
   #ctxmeter { display:flex; align-items:center; gap:7px; font-size:11px; color:var(--dim); flex:0 1 auto; min-width:0; }
   #ctxringwrap { position:relative; flex-shrink:0; width:30px; height:30px; }
   #ctxring { position:absolute; inset:0; width:100%; height:100%; }
@@ -342,6 +342,38 @@
   }
   body.side-resizing { cursor:col-resize; user-select:none; }
   body.side-resizing #sidebar { pointer-events:none; }
+
+  /* ui-polish-20261117: markdown tables/lists/headings, per-message actions,
+     back-to-bottom pill, image lightbox, toast, edit-resend hint. */
+  .md-h { display:block; margin:12px 0 5px; line-height:1.45; }
+  .md-h1 { font-size:1.3em; } .md-h2 { font-size:1.18em; } .md-h3 { font-size:1.08em; }
+  .md-list { margin:7px 0; padding-left:23px; }
+  .md-list li { margin:3px 0; }
+  .md-hr { border:0; border-top:1px solid var(--border); margin:12px 0; }
+  .md-tablewrap { overflow-x:auto; margin:9px 0; max-width:100%; }
+  .md-table { border-collapse:collapse; font-size:13px; max-width:100%; }
+  .md-table th,.md-table td { border:1px solid var(--border); padding:6px 11px; text-align:left; vertical-align:top; }
+  .md-table th { background:#2d2d30; font-weight:650; white-space:nowrap; }
+  .md-table tr:nth-child(even) td { background:#ffffff08; }
+  .msg { position:relative; }
+  .msg-actions { position:absolute; top:7px; right:8px; display:flex; gap:4px; opacity:0; pointer-events:none; transition:opacity .15s; }
+  .msg:hover .msg-actions, .msg:focus-within .msg-actions { opacity:1; pointer-events:auto; }
+  @media (hover:none) { .msg-actions { opacity:1; pointer-events:auto; } .msg .who { padding-right:56px; } }
+  .msg-actions .ma { min-width:26px; min-height:26px; padding:2px 6px; font-size:12px; line-height:1.3; background:#1e1e1fdd; border:1px solid var(--border); border-radius:7px; color:var(--dim); }
+  .msg-actions .ma:hover { color:var(--text); border-color:#3794ff; background:#2a2d2e; }
+  #maincol { position:relative; }
+  #scrollBottom { position:absolute; left:50%; bottom:104px; transform:translateX(-50%); z-index:9; width:38px; height:38px; border-radius:50%; background:#2d2d30f2; border:1px solid #4a4a4a; color:var(--text); font-size:17px; line-height:1; box-shadow:0 6px 20px #0007; padding:0; }
+  #scrollBottom[hidden] { display:none; }
+  #scrollBottom:hover { border-color:#3794ff; background:#37373d; }
+  @media (max-width:760px) { #scrollBottom { bottom:92px; } }
+  .lightbox { position:fixed; inset:0; z-index:60; background:#000d; display:grid; place-items:center; padding:18px; cursor:zoom-out; }
+  .lightbox[hidden] { display:none; }
+  .lightbox img { max-width:100%; max-height:100%; object-fit:contain; border-radius:10px; box-shadow:0 20px 70px #000c; }
+  .toast { position:fixed; left:50%; bottom:86px; transform:translateX(-50%); z-index:70; max-width:min(520px,92vw); background:#2d2d30f0; border:1px solid #4a4a4a; color:var(--text); font-size:13px; padding:9px 16px; border-radius:11px; box-shadow:0 10px 30px #0008; pointer-events:none; }
+  .toast[hidden] { display:none; }
+  #editHint { max-width:900px; margin:0 auto 6px; font-size:11.5px; color:#8ab4f8; display:flex; gap:8px; align-items:center; }
+  #editHint[hidden] { display:none; }
+  #editHint button { min-height:24px; padding:2px 8px; font-size:11px; }
 </style>
 <link rel="stylesheet" href="vendor/katex/katex.min.css">
 <script src="vendor/katex/katex.min.js"></script>
@@ -385,9 +417,11 @@
   <div id="resizer" role="separator" aria-orientation="vertical" aria-label="拖动调整会话列表宽度" title="拖动调整宽度 · 双击恢复默认"></div>
   <div id="maincol">
     <main id="chat"></main>
+    <button id="scrollBottom" type="button" title="回到底部" hidden>↓</button>
     <footer>
       <div id="statusbar"></div>
       <div id="attrow"></div>
+      <div id="editHint" hidden><span>✎ 编辑重发模式 — 修改后点发送，原消息不会被删除</span><button id="editCancel" class="ghost" type="button">取消编辑</button></div>
 
       <div class="row">
         <button id="attach" class="ghost" title="附加图片/文件">📎</button>
@@ -453,6 +487,7 @@
     </form>
   </section>
 </div>
+<div id="lightbox" class="lightbox" hidden><img alt=""></div>
 <script src="app/app.js"></script>
 </body>
 </html>

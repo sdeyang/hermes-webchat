@@ -354,8 +354,45 @@ function md(text, opts){
   text=text.replace(/(^|\s)(https?:\/\/[^\s<>"']+)/g,(_,prefix,url)=>prefix+hold(mediaTag(url)));
   text=esc(text);
   text=text.replace(/`([^`\n]+)`/g,'<code>$1</code>').replace(/\*\*([^*\n]+)\*\*/g,'<strong>$1</strong>');
-  text=text.replace(/^#{1,6} (.+)$/gm,'<strong class="md-heading">$1</strong>');
+  text=text.replace(/~~([^~\n]+)~~/g,'<del>$1</del>');
+  text=text.replace(/^### (.+)$/gm,'<strong class="md-h md-h3">$1</strong>')
+           .replace(/^## (.+)$/gm,'<strong class="md-h md-h2">$1</strong>')
+           .replace(/^# (.+)$/gm,'<strong class="md-h md-h1">$1</strong>');
   text=text.replace(/^&gt; (.+)$/gm,'<blockquote>$1</blockquote>');
+  // ui-polish-20261117: GFM pipe tables -> <table>. Line-based: header row +
+  // |---| separator (+ optional : alignment) + body rows. Runs after esc(), so
+  // cell content is already safe; code/links are ZZBLOCK placeholders here.
+  {
+    const lines=text.split('\n');
+    const isDelim=l=>/\|/.test(l)&&/^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$/.test(l);
+    const cutRow=r=>r.replace(/^\s*\|/,'').replace(/\s*\|\s*$/,'').split('|');
+    for(let i=0;i+1<lines.length;i++){
+      if(!lines[i].includes('|')||!isDelim(lines[i+1]))continue;
+      let j=i+2;
+      while(j<lines.length&&lines[j].includes('|')&&lines[j].trim())j++;
+      const head=cutRow(lines[i]);
+      const align=cutRow(lines[i+1]).map(c=>{const t=c.trim();return t.startsWith(':')&&t.endsWith(':')?'center':t.endsWith(':')?'right':t.startsWith(':')?'left':'';});
+      const cellAttr=k=>align[k]?' style="text-align:'+align[k]+'"':'';
+      let h='<div class="md-tablewrap"><table class="md-table"><thead><tr>'+
+        head.map((c,k)=>'<th'+cellAttr(k)+'>'+c.trim()+'</th>').join('')+'</tr></thead><tbody>';
+      for(let r=i+2;r<j;r++){const cells=cutRow(lines[r]);h+='<tr>'+head.map((_,k)=>'<td'+cellAttr(k)+'>'+((cells[k]||'').trim())+'</td>').join('')+'</tr>';}
+      h+='</tbody></table></div>';
+      lines.splice(i,j-i,h);
+    }
+    text=lines.join('\n');
+  }
+  text=text.replace(/^([-*_]){3,}[ \t]*$/gm,'<hr class="md-hr">');
+  // ui-polish-20261117: consecutive "- "/"* "/"1. " lines become a real
+  // <ul>/<ol> (with ☑/☐ for task items) instead of bare text+<br>.
+  text=text.replace(/(?:^|\n)((?:(?:[-*]|\d{1,9}\.) )[^\n]*(?:\n(?:(?:[-*]|\d{1,9}\.) )[^\n]*)*)/g,(m,block)=>{
+    const ordered=/^\d/.test(block);
+    const items=block.split('\n').map(l=>{
+      let t=l.replace(/^(?:[-*]|\d{1,9}\.) /,'');
+      const cm=t.match(/^\[([ xX])\] /); if(cm){ t=(cm[1].toLowerCase()==='x'?'☑ ':'☐ ')+t.slice(cm[0].length); }
+      return '<li>'+t+'</li>';
+    }).join('');
+    return '\n'+(ordered?'<ol class="md-list">':'<ul class="md-list">')+items+(ordered?'</ol>':'</ul>')+'\n';
+  });
   text=text.replace(/\n/g,'<br>');
   return text.replace(/ZZBLOCK(\d+)ZZ/g,(_,i)=>blocks[Number(i)]||'');
 }
@@ -551,6 +588,7 @@ function addMsg(who, html, tools, extraHtml, ts){
     d.appendChild(t);
   }
   if (extraHtml) d.insertAdjacentHTML('beforeend', extraHtml);
+  attachMsgActions(d, body, who);   // ui-polish-20261117: copy / edit-resend
   chat.appendChild(d);
   if (atBottom()) chat.scrollTop = chat.scrollHeight;
   return body;
@@ -581,6 +619,93 @@ function addNote(text){
   chat.appendChild(d);
   if (stick) chat.scrollTop = chat.scrollHeight;
   return d;
+}
+
+// ---- ui-polish-20261117: toast ----
+let _toastEl=null,_toastT=0;
+function toast(msg){
+  if(!_toastEl){_toastEl=document.createElement('div');_toastEl.className='toast';_toastEl.setAttribute('role','status');document.body.appendChild(_toastEl);}
+  _toastEl.textContent=msg;_toastEl.hidden=false;
+  clearTimeout(_toastT);_toastT=setTimeout(()=>{_toastEl.hidden=true;},1800);
+}
+
+// ---- ui-polish-20261117: per-message actions (copy / edit-resend) ----
+let editingMsgEl=null;
+function clearEditResend(){
+  if(editingMsgEl){editingMsgEl.classList.remove('editing');editingMsgEl=null;}
+  document.getElementById('editHint').hidden=true;
+}
+function startEditResend(d, body){
+  if(streaming||compactionInProgress||submitting){toast('生成中，不能编辑重发');return;}
+  const text=(body.innerText||'').trim();
+  if(!text)return;
+  if(editingMsgEl&&editingMsgEl!==d)editingMsgEl.classList.remove('editing');
+  editingMsgEl=d; d.classList.add('editing');
+  input.value=text; resizeComposer(); input.focus();
+  document.getElementById('editHint').hidden=false;
+}
+document.getElementById('editCancel').onclick=clearEditResend;
+function attachMsgActions(d, body, who){
+  const bar=document.createElement('div'); bar.className='msg-actions'; bar.setAttribute('aria-hidden','true');
+  const cp=document.createElement('button'); cp.className='ma'; cp.type='button'; cp.textContent='⧉'; cp.title='复制文本';
+  cp.onclick=()=>{const t=(body.innerText||'').trim();if(!t)return;
+    (navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(()=>toast('已复制消息'),()=>toast('复制失败（浏览器限制）'));};
+  bar.appendChild(cp);
+  if(who==='user'){
+    const ed=document.createElement('button'); ed.className='ma'; ed.type='button'; ed.textContent='✎'; ed.title='编辑重发（原消息保留）';
+    ed.onclick=()=>startEditResend(d,body);
+    bar.appendChild(ed);
+  }
+  d.appendChild(bar);
+}
+
+// ---- ui-polish-20261117: back-to-bottom pill ----
+const scrollBtn=document.getElementById('scrollBottom');
+function updateScrollBtn(){ scrollBtn.hidden=atBottom(); }
+chat.addEventListener('scroll',updateScrollBtn,{passive:true});
+// content can grow while the scrollTop stays put (streaming above the fold) —
+// re-check on DOM changes too, not just scroll events
+new MutationObserver(updateScrollBtn).observe(chat,{childList:true,subtree:true,characterData:true});
+scrollBtn.onclick=()=>{chat.scrollTo({top:chat.scrollHeight,behavior:'smooth'});};
+
+// ---- ui-polish-20261117: image lightbox ----
+const lightbox=document.getElementById('lightbox');
+const lightboxImg=lightbox.querySelector('img');
+chat.addEventListener('click',e=>{
+  const img=e.target.closest('img.media-image');
+  if(!img||!img.src)return;
+  const a=img.closest('a'); if(a)e.preventDefault();   // don't also open a new tab
+  lightboxImg.src=img.currentSrc||img.src;
+  lightboxImg.alt=img.alt||'';
+  lightbox.hidden=false;
+});
+function closeLightbox(){ if(!lightbox.hidden){lightbox.hidden=true;lightboxImg.removeAttribute('src');} }
+lightbox.onclick=closeLightbox;
+
+// ---- ui-polish-20261117: per-session draft (survives switching & reloads) ----
+function draftKey(sid){ return 'hermes_draft_'+currentAgent+'_'+sid; }
+let _draftT=0;
+input.addEventListener('input',()=>{
+  clearTimeout(_draftT);
+  _draftT=setTimeout(()=>{
+    if(!currentSid)return;
+    try{ input.value.trim()?localStorage.setItem(draftKey(currentSid),input.value):localStorage.removeItem(draftKey(currentSid)); }catch(e){}
+  },300);
+});
+function swapDraft(oldSid,newSid){
+  try{
+    if(oldSid&&oldSid!==newSid){const v=input.value.trim();v?localStorage.setItem(draftKey(oldSid),v):localStorage.removeItem(draftKey(oldSid));}
+    input.value=(newSid&&localStorage.getItem(draftKey(newSid)))||'';
+    resizeComposer();
+  }catch(e){}
+}
+
+// ---- ui-polish-20261117: background-completion title flash ----
+function flashTitle(label){
+  if(!document.hidden)return;
+  const old=document.title;
+  document.title=label+' · '+old;
+  setTimeout(()=>{document.title=old;},6000);
 }
 
 // ---- thinking (reasoning) box ----
@@ -1238,6 +1363,7 @@ function purgeSessionLocalData(sid){
   const scope = cacheScope(sid);
   localStorage.removeItem('hermes_ctx_state_' + scope);
   localStorage.removeItem('hermes_ctx_' + scope);
+  localStorage.removeItem('hermes_draft_' + currentAgent + '_' + sid);  // ui-polish-20261117
   cacheDelete(sid);   // IndexedDB message cache
   try {
     const m = JSON.parse(localStorage.getItem(autoCompactGuardKey) || '{}');
@@ -1294,7 +1420,9 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape' && !confirmOv
 async function openSession(sid){
   detachStream();
   const epoch=++viewEpoch;
+  const prevSid=currentSid;   // ui-polish-20261117: draft swap needs the old sid
   currentSid=sid;
+  swapDraft(prevSid,sid);
   localStorage.setItem(agentSessionKey(currentAgent),sid);
   chat.innerHTML='';
   if(!restoreCtxState(sid)) resetCtx();
@@ -1496,6 +1624,10 @@ function appendRunNote(body,text){ const d=document.createElement('div');d.class
 async function parseSseResponse(resp,onEvent){
   if(!resp.ok) throw new Error('HTTP '+resp.status+' '+(await resp.text()).slice(0,200));
   if(!resp.body) throw new Error('浏览器不支持流式响应');
+  // ui-polish-20261117: eventId was never declared here — in sloppy mode it
+  // silently became a GLOBAL shared by every stream (a stale cursor from one
+  // session could leak into another). Now local to this parse.
+  let eventId=0;
   const reader=resp.body.getReader(), dec=new TextDecoder(); let buf='';
   while(true){
     const {done,value}=await reader.read(); if(done)break;
@@ -1563,6 +1695,14 @@ async function attachStream(jobId, epoch, restoreUser=false){
   const renderer=makeStreamRenderer(body), msgEl=body.parentElement;
   let streamText='', thinkTT=null, thinkBox=null, cursor=0, done=false, retries=0, insertedUser=false;
   const toolNote=addNote('⏳ Agent 正在处理…');
+  // ui-polish-20261117: big self-hosted contexts can prefill for minutes; show
+  // an elapsed clock until the first token so the page doesn't look frozen.
+  const t0=Date.now(); let firstTok=false;
+  const waitTimer=setInterval(()=>{
+    if(firstTok)return;
+    const s=Math.round((Date.now()-t0)/1000);
+    toolNote.textContent='⏳ Agent 正在处理…等待首字 '+s+'s'+(s>=60?'（大会话预填充较慢，属正常）':'');
+  },1000);
   document.getElementById('send').style.display='none';
   document.getElementById('stop').style.display='inline-block';
 
@@ -1580,7 +1720,7 @@ async function attachStream(jobId, epoch, restoreUser=false){
             const user=addMsg('user',md(text)||'（附件）',null,null,Date.now()/1000).parentElement;
             chat.insertBefore(user,msgEl);
             insertedUser=true;
-          }else if(ev==='assistant.delta'&&j.delta){streamText+=j.delta;addEstimatedOutput(j.delta);renderer.update(streamText);}
+          }else if(ev==='assistant.delta'&&j.delta){streamText+=j.delta;firstTok=true;addEstimatedOutput(j.delta);renderer.update(streamText);}
           else if(ev==='tool.progress'&&j.tool_name==='_thinking'){
             if(!thinkTT){const r=makeThinkBox(msgEl,'思考中…');thinkTT=r.tt;thinkBox=r.box;}
           }else if(ev==='tool.started'){
@@ -1619,10 +1759,18 @@ async function attachStream(jobId, epoch, restoreUser=false){
       }
     }
   }finally{
-    if(epoch===viewEpoch && activeJob===jobId){
+    clearInterval(waitTimer);
+    // ui-polish-20261117: if this tab is in the background, mark it finished.
+    // Only for the CURRENT view's own run — switching sessions aborts the
+    // attachStream without ending the upstream job, and must not flash.
+    // (capture BEFORE detachStream(): it nulls activeJob)
+    const isCurrentRun = epoch===viewEpoch && activeJob===jobId;
+    if(isCurrentRun){
       renderer.update(streamText,true);toolNote.remove();
       detachStream();refreshContextUsage({silent:true});loadSessions();
     }
+    if(isCurrentRun)
+      flashTitle(done?'✅ 回复完成':'⏹ 运行结束');
   }
 }
 
@@ -1636,7 +1784,9 @@ async function send(){
   if(text==='/compact'){input.value='';compactSession(true).catch(e=>addNote('压缩失败: '+e.message));return;}
 
   submitting=true; // Guard the entire asynchronous preparation, not just POST.
+  const wasEditing=editingMsgEl; clearEditResend();  // ui-polish-20261117
   input.value=''; resizeComposer();
+  if(currentSid){try{localStorage.removeItem(draftKey(currentSid));}catch(e){}}  // ui-polish-20261117
   const currentAttachments=attachments.slice();
   let userHtml=md(text)||'';
   for(const a of currentAttachments){
@@ -1645,6 +1795,7 @@ async function send(){
   chat.querySelector('.welcome')?.remove();
   const stick = atBottom();
   addMsg('user',userHtml||'（附件）',null,null,Date.now()/1000);
+  if(wasEditing)toast('已重发（原消息保留在记录中）');  // ui-polish-20261117
   if (stick) chat.scrollTop = chat.scrollHeight;   // always follow my own message
 
   const images=currentAttachments.filter(a=>a.isImage);
@@ -1756,7 +1907,16 @@ function closeSidebar(){ sidebar.classList.remove('open'); overlay.classList.rem
 document.getElementById('menu').onclick = () => { const open = sidebar.classList.toggle('open'); overlay.classList.toggle('open',open); };
 overlay.onclick = closeSidebar;
 document.getElementById('settingsToggle').onclick = () => document.getElementById('keyrow').classList.toggle('open');
-document.addEventListener('keydown', e => { if(e.key==='Escape'){closeSidebar();showAgentDialog(false);document.getElementById('keyrow').classList.remove('open');} });
+document.addEventListener('keydown', e => { if(e.key==='Escape'){closeLightbox();closeSidebar();showAgentDialog(false);document.getElementById('keyrow').classList.remove('open');} });
+// ui-polish-20261117: Ctrl/Cmd+K focuses the sidebar search (and opens the
+// drawer on mobile), so jumping between sessions needs no mouse.
+document.addEventListener('keydown', e => {
+  if((e.ctrlKey||e.metaKey) && (e.key==='k'||e.key==='K')){
+    e.preventDefault();
+    if(window.innerWidth<=760){sidebar.classList.add('open');overlay.classList.add('open');}
+    const s=document.getElementById('ssearch'); s.focus(); s.select();
+  }
+});
 const originalOpenSession = openSession;
 openSession = async function(sid){ closeSidebar(); return originalOpenSession(sid); };
 function resizeComposer(){ input.style.height='48px'; input.style.height=Math.min(input.scrollHeight,180)+'px'; }
