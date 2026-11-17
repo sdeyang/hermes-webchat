@@ -602,7 +602,7 @@ async function saveLocalSessionState(sid,state){
   return api('/local/session-state',{method:'POST',body:JSON.stringify({sid,state,agent:currentAgent})});
 }
 
-function addMsg(who, html, tools, extraHtml, ts){
+function buildMsgEl(who, html, tools, extraHtml, ts){
   const d = document.createElement('div');
   d.className = 'msg ' + who;
   d.innerHTML = '<div class="who">' + (who === 'user' ? '你' : 'Hermes')
@@ -619,6 +619,10 @@ function addMsg(who, html, tools, extraHtml, ts){
   }
   if (extraHtml) d.insertAdjacentHTML('beforeend', extraHtml);
   attachMsgActions(d, body, who);   // ui-polish-20261117: copy / edit-resend
+  return { d, body };
+}
+function addMsg(who, html, tools, extraHtml, ts){
+  const { d, body } = buildMsgEl(who, html, tools, extraHtml, ts);
   chat.appendChild(d);
   if (atBottom()) chat.scrollTop = chat.scrollHeight;
   return body;
@@ -721,22 +725,56 @@ new MutationObserver(updateScrollBtn).observe(chat,{childList:true,subtree:true,
 scrollBtn.onclick=()=>{chat.scrollTo({top:chat.scrollHeight,behavior:'smooth'});};
 
 // ---- ui-polish-20261117d: send queue (Enter while a run is in flight) ----
-// Items live in memory only, keyed by session; flushed one-at-a-time when that
-// session's run ends. Attachments ride along because they're already uploaded
-// to the gateway (path exists) — no compression anywhere in this path.
+// Items live per session; flushed one-at-a-time when that session's run ends.
+// Attachments ride along because they're already uploaded to the gateway
+// (path exists) — no compression anywhere in this path.
+// ui-polish-20261117f: the whole queue is mirrored to IndexedDB (QUEUE_STORE,
+// one record per agent) so a refresh or a closed tab no longer evaporates
+// queued messages; image dataUrls are original bytes, stored as-is.
 const _sendQueue = [];   // {sid, text, atts}
 const QUEUE_MAX = 10;
+let _queueHydrated = false;
+function queuePersist(){
+  if (_idbBroken) return;
+  idbReq(QUEUE_STORE, 'readwrite', st => {
+    try {
+      const mine = _sendQueue.filter(q => q.agent === currentAgent);
+      if (mine.length) st.put({ agent: currentAgent, items: mine });
+      else st.delete(currentAgent);
+      return null;
+    } catch(e){ return null; }
+  }).catch(() => {});
+}
+async function queueHydrate(){
+  if (_queueHydrated || _idbBroken) return;
+  _queueHydrated = true;
+  try {
+    const rec = await idbReq(QUEUE_STORE, 'readonly', st => st.get(currentAgent));
+    if (!rec || !Array.isArray(rec.items) || !rec.items.length) return;
+    // drop items whose session vanished while the tab was closed
+    let live = null;
+    try { const d = await api('/api/sessions?limit=100'); live = new Set(((d.data||[]).map(s=>s.id))); } catch(e){}
+    const items = rec.items.filter(q => q && q.sid && (!live || live.has(q.sid)));
+    if (items.length) {
+      _sendQueue.push(...items);
+      renderQueueStrip();
+      toast('已恢复 ' + items.length + ' 条排队消息');
+    }
+    if (items.length !== rec.items.length) queuePersist();
+  } catch(e){ /* queue simply stays empty */ }
+}
 function enqueueSend(text){
   if(_sendQueue.filter(q=>q.sid===currentSid).length >= QUEUE_MAX){
     toast('排队已满（'+QUEUE_MAX+' 条）'); return;
   }
   if(!text && !attachments.length) return;
-  _sendQueue.push({sid:currentSid, text, atts:attachments.slice()});
+  _sendQueue.push({agent:currentAgent, sid:currentSid, text, atts:attachments.slice()});
   input.value=''; resizeComposer();
   attachments.forEach(a=>{if(a.previewUrl)URL.revokeObjectURL(a.previewUrl);});
   attachments=[]; renderAttachments();
   if(currentSid){try{localStorage.removeItem(draftKey(currentSid));}catch(e){}}
   renderQueueStrip();
+  queuePersist();
   toast('已排队 · 本轮结束自动发送');
 }
 function renderQueueStrip(){
@@ -749,7 +787,7 @@ function renderQueueStrip(){
     const preview=(q.text||'').slice(0,60)||(q.atts.length?'（附件）':'');
     row.innerHTML='<span>⏳</span><span class="t">'+esc(preview)+'</span>';
     const x=document.createElement('span'); x.className='x'; x.textContent='✕'; x.title='移出队列';
-    x.onclick=()=>{ _sendQueue.splice(i,1); renderQueueStrip(); };
+    x.onclick=()=>{ _sendQueue.splice(i,1); renderQueueStrip(); queuePersist(); };
     row.appendChild(x); strip.appendChild(row);
   }
 }
@@ -760,6 +798,7 @@ function flushQueue(){
   if(idx<0) return;
   const [item]=_sendQueue.splice(idx,1);
   renderQueueStrip();
+  queuePersist();
   input.value=item.text||''; resizeComposer();
   attachments=item.atts||[]; renderAttachments();
   send().catch(()=>{});
@@ -979,7 +1018,7 @@ async function fillRealReasoning(sid, tt, box){
 // cache and only fetches the delta. localStorage (~5MB) cannot hold this
 // (top 52 sessions measured 15.5MB raw / 3.6MB gzip on 2026-11-16), hence IDB.
 const SIDEBAR_MAX_SESSIONS = 50;
-const CACHE_DB = 'hermes_webchat_cache', CACHE_VER = 1, CACHE_STORE = 'msgcache';
+const CACHE_DB = 'hermes_webchat_cache', CACHE_VER = 2, CACHE_STORE = 'msgcache', QUEUE_STORE = 'sendqueue';
 const CACHE_PAGE = 500;          // API max page — sessions at/above this are not cache-complete
 const CACHE_MAX_ENTRIES = 120;   // LRU cap
 const CACHE_TTL_MS = 7 * 24 * 3600 * 1000;
@@ -992,9 +1031,15 @@ function idbOpen(){
   return new Promise((res, rej) => {
     let req;
     try { req = indexedDB.open(CACHE_DB, CACHE_VER); } catch(e){ _idbBroken = true; return rej(e); }
-    req.onupgradeneeded = () => {
+    req.onupgradeneeded = (ev) => {
       const db = req.result;
+      // v2: cached pages now mean "the NEWEST page" (order=latest); any v1 entry
+      // holds the OLDEST page under the old fetch — drop the store so nothing
+      // renders a stale/oldest page under new semantics.
+      if (ev.oldVersion < 2 && db.objectStoreNames.contains(CACHE_STORE)) db.deleteObjectStore(CACHE_STORE);
       if (!db.objectStoreNames.contains(CACHE_STORE)) db.createObjectStore(CACHE_STORE, { keyPath: 'sid' });
+      // ui-polish-20261117f: queued-but-unsent messages survive reloads here
+      if (!db.objectStoreNames.contains(QUEUE_STORE)) db.createObjectStore(QUEUE_STORE, { keyPath: 'agent' });
     };
     req.onsuccess = () => { _idb = req.result; res(_idb); };
     req.onerror = () => { _idbBroken = true; rej(req.error || new Error('IndexedDB open failed')); };
@@ -1073,7 +1118,10 @@ async function fetchSessionRows(sid, base){
       return { rows: base.rows.concat(extra), changed: true, complete: base.complete && !more };
     }
   }
-  const d = await api('/api/sessions/' + encodeURIComponent(sid) + '/messages?order=oldest&limit=' + CACHE_PAGE);
+  // ui-polish-20261117f: full-page fallback pulls the NEWEST page (same semantics
+  // as openSession's cold path). The delta branch above only runs for complete
+  // (<CACHE_PAGE) caches, where oldest-first and latest-first are the same rows.
+  const d = await api('/api/sessions/' + encodeURIComponent(sid) + '/messages?order=latest&limit=' + CACHE_PAGE);
   const rows = d.data || [];
   const more = !!(d.pagination && d.pagination.returned >= CACHE_PAGE);
   return { rows, changed: !(base && base.rows && sameRowIds(base.rows, rows)), complete: !more };
@@ -1654,6 +1702,11 @@ function purgeSessionLocalData(sid){
   localStorage.removeItem('hermes_ctx_state_' + scope);
   localStorage.removeItem('hermes_ctx_' + scope);
   localStorage.removeItem('hermes_draft_' + currentAgent + '_' + sid);  // ui-polish-20261117
+  // ui-polish-20261117f: queued messages for a deleted session must go too
+  if (_sendQueue.some(q => q.sid === sid)){
+    for (let i = _sendQueue.length - 1; i >= 0; i--) if (_sendQueue[i].sid === sid) _sendQueue.splice(i, 1);
+    renderQueueStrip(); queuePersist();
+  }
   cacheDelete(sid);   // IndexedDB message cache
   try {
     const m = JSON.parse(localStorage.getItem(autoCompactGuardKey) || '{}');
@@ -1742,11 +1795,17 @@ async function openSession(sid){
       }
       if(epoch!==viewEpoch)return;
     }else{
-      const d=await api('/api/sessions/'+encodeURIComponent(sid)+'/messages?order=oldest&limit='+CACHE_PAGE);
+      // ui-polish-20261117f: order=latest pulls the NEWEST page (offset counts
+      // back from the newest row; rows still come back oldest-first). The old
+      // order=oldest first page hid the newest replies of any session at/above
+      // CACHE_PAGE with no way to reach them.
+      const d=await api('/api/sessions/'+encodeURIComponent(sid)+'/messages?order=latest&limit='+CACHE_PAGE);
       if(epoch!==viewEpoch)return;
       rows=d.data||[];
       cachePut(sid,{rows,fetchedAt:Date.now(),lastRead:Date.now(),complete:!(d.pagination&&d.pagination.returned>=CACHE_PAGE),maxId:(rows[rows.length-1]||{}).id||0});
     }
+    _earlierInfo = { hasEarlier: rows.length >= CACHE_PAGE, oldestId: (rows[0]||{}).id || 0, offset: rows.length };
+    updateLoadEarlierBtn();
     if(!rendered) renderLoadedRows(sid, rows, epoch);
     if(epoch!==viewEpoch)return;
   }catch(e){if(epoch===viewEpoch)addNote('加载历史失败: '+e.message);}
@@ -1754,6 +1813,96 @@ async function openSession(sid){
   loadSessions();
   await resumeActiveJob(epoch);
 }
+// ui-polish-20261117f: "load earlier" for sessions beyond one page. The first
+// page is the NEWEST CACHE_PAGE rows; keyset paging (after_id is incompatible
+// with offset paging upstream) walks backwards from the loaded oldest row.
+// New bubbles are prepended with the scroll position re-anchored to the old
+// top row so the viewport doesn't jump.
+let _earlierInfo = { hasEarlier:false, oldestId:0, offset:0 };
+const loadEarlierBtn = document.getElementById('loadEarlier');
+function updateLoadEarlierBtn(){
+  loadEarlierBtn.hidden = !(_earlierInfo && _earlierInfo.hasEarlier) || !currentSid;
+}
+loadEarlierBtn.onclick = async () => {
+  if(!currentSid || streaming) return;
+  const sid = currentSid, epoch = viewEpoch, oldest = _earlierInfo.oldestId;
+  loadEarlierBtn.disabled = true; loadEarlierBtn.textContent = '加载中…';
+  try{
+    // order=latest pages back from the newest by offset (the upstream has no
+    // before_id); rows inside a page still come oldest-first. A run that
+    // appends mid-paging shifts the window, so rows already on screen are
+    // filtered out by id.
+    const d = await api('/api/sessions/'+encodeURIComponent(sid)+'/messages?order=latest&offset='+_earlierInfo.offset+'&limit='+CACHE_PAGE);
+    if(epoch!==viewEpoch) return;
+    const returned = (d.data||[]).length;
+    const rows = (d.data||[]).filter(r => !oldest || r.id < oldest);
+    _earlierInfo.offset += CACHE_PAGE;
+    if(!rows.length){
+      _earlierInfo.hasEarlier = returned >= CACHE_PAGE;   // all-duplicate page but more may exist further back
+      updateLoadEarlierBtn();
+      if(!_earlierInfo.hasEarlier) toast('已加载到最早的消息');
+      return;
+    }
+    const oldScroll = chat.scrollTop, oldHeight = chat.scrollHeight;
+    await prependLoadedRows(sid, rows, epoch);
+    if(epoch!==viewEpoch) return;
+    chat.scrollTop = oldScroll + (chat.scrollHeight - oldHeight);   // keep the viewport anchored
+    _earlierInfo = { hasEarlier: returned >= CACHE_PAGE, oldestId: rows[0].id, offset: _earlierInfo.offset };
+    updateLoadEarlierBtn();
+  }catch(e){ if(epoch===viewEpoch) addNote('加载更早消息失败: '+e.message); }
+  finally{ loadEarlierBtn.disabled=false; if(loadEarlierBtn.textContent==='加载中…')loadEarlierBtn.textContent='↑ 加载更早'; }
+};
+// Render an OLDER page above the current content (mirror of renderLoadedRows,
+// prepending in oldest-first order so the timeline stays chronological).
+function prependLoadedRows(sid, rows, epoch){
+  const paint = ++_paintId;
+  const alive = () => epoch === viewEpoch && paint === _paintId;
+  const rawRows = rows.map(m=>{
+    if(typeof m.content==='string') return m.content;
+    if(Array.isArray(m.content)) return m.content.map(x=>x.type==='text'?x.text:(x.type==='image_url'?'[screenshot]':JSON.stringify(x))).join('\n');
+    return m.content==null?'':JSON.stringify(m.content);
+  });
+  const allIds=[];
+  for(const raw of rawRows) for(const id of attachmentIds(raw)) if(!allIds.includes(id)) allIds.push(id);
+  return Promise.all([
+    allIds.length?fetchAttachmentMap(allIds).catch(()=>({})):{},
+  ]).then(([attMap])=>{
+    if(!alive())return;
+    const first = chat.firstChild;
+    const box = document.createDocumentFragment();
+    let lastDay='';
+    const dayKey=ts=>{ if(!ts)return ''; const d=new Date(ts*1000); return d.getFullYear()+'-'+d.getMonth()+'-'+d.getDate(); };
+    for(let ri=0;ri<rows.length;ri++){
+      const m=rows[ri], raw0=rawRows[ri];
+      const dk=dayKey(m.timestamp);
+      if(dk && dk!==lastDay){
+        lastDay=dk;
+        const sep=document.createElement('div');sep.className='day-sep';
+        sep.textContent=new Date(m.timestamp*1000).toLocaleDateString('zh-CN',{year:'numeric',month:'long',day:'numeric'});
+        box.appendChild(sep);
+      }
+      if(m.role==='user'){
+        const ids=attachmentIds(raw0);
+        let raw=raw0.replace(/\[图片 (uploads\/[^\s\]]+)\]/g,(mm,u)=>{return '';});
+        const clean=cleanStoredUserText(raw);
+        let html=clean?md(clean):'';
+        for(const id of ids) html+=attachmentHtml(attMap[id]);
+        box.appendChild(buildMsgEl('user',html||'（附件）',null,null,m.timestamp).d);
+      }else if(m.role==='assistant'){
+        const tools=(m.tool_calls||[]).map(t=>t.function?t.function.name:'?');
+        const content=typeof m.content==='string'?m.content:'';
+        if(content||tools.length){
+          const built=buildMsgEl('assistant',applyFileButtons(md(content),content)||'(工具调用)',tools,null,m.timestamp);
+          bindRendered(built.d);
+          if(m.reasoning) makeThinkBox(built.body,m.reasoning,true);
+          box.appendChild(built.d);
+        }
+      }
+    }
+    chat.insertBefore(box, first);
+  });
+}
+
 // Render one transcript page into the chat pane (extracted from openSession so
 // the cached fast path and the network path share one renderer).
 // _paintId serialises overlapping paints: when openSession paints the cached
@@ -1939,6 +2088,43 @@ async function addFiles(files){
   }
 }
 document.getElementById('file').onchange = async (e) => { await addFiles(e.target.files); e.target.value=''; };
+
+// ---- ui-polish-20261117f: whole-window drag & drop upload ----
+// Files dragged anywhere into the page join the composer the same way 📎/paste
+// does (addFiles uploads original bytes — no compression). dragenter/leave are
+// counted because dragover fires continuously and enter/leave fires for every
+// child element crossing.
+const dropzone = document.getElementById('dropzone');
+let _dragDepth = 0;
+const _hasFiles = ev => {
+  const dt = ev.dataTransfer;
+  if (!dt) return false;
+  if (Array.from(dt.types || []).includes('Files')) return true;
+  return false;
+};
+window.addEventListener('dragenter', ev => {
+  if (!_hasFiles(ev) || !authenticated) return;
+  ev.preventDefault();
+  _dragDepth++;
+  dropzone.hidden = false;
+});
+window.addEventListener('dragover', ev => {
+  if (!_hasFiles(ev) || !authenticated) return;
+  ev.preventDefault();
+  try { ev.dataTransfer.dropEffect = 'copy'; } catch(e){}
+});
+window.addEventListener('dragleave', ev => {
+  if (!_hasFiles(ev)) return;
+  _dragDepth = Math.max(0, _dragDepth - 1);
+  if (!_dragDepth) dropzone.hidden = true;
+});
+window.addEventListener('drop', async ev => {
+  if (!_hasFiles(ev)) return;
+  ev.preventDefault();
+  _dragDepth = 0; dropzone.hidden = true;
+  if (!authenticated) return;
+  await addFiles(ev.dataTransfer.files);
+});
 input.addEventListener('paste', async (e) => {
   const items=e.clipboardData&&e.clipboardData.items?e.clipboardData.items:[]; const files=[];
   for(const it of items){ if(it.kind==='file'){const f=it.getAsFile();if(f)files.push(f);} }
@@ -2138,7 +2324,8 @@ async function send(){
   }
   chat.querySelector('.welcome')?.remove();
   const stick = atBottom();
-  addMsg('user',userHtml||'（附件）',null,null,Date.now()/1000);
+  const userBody = addMsg('user',userHtml||'（附件）',null,null,Date.now()/1000);
+  const userEl = userBody.closest('.msg');
   if(wasEditing)toast('已重发（原消息保留在记录中）');  // ui-polish-20261117
   if (stick) chat.scrollTop = chat.scrollHeight;   // always follow my own message
 
@@ -2182,7 +2369,21 @@ async function send(){
     const job=result.job_id;
     if(currentAgent===agent && currentSid===sid) await attachStream(job, ++viewEpoch);
   }catch(e){
-    if(currentAgent===agent && currentSid===sid){addNote('⚠ 发送失败：'+e.message);setStatus('发送失败');}
+    if(currentAgent===agent && currentSid===sid){
+      addNote('⚠ 发送失败：'+e.message);setStatus('发送失败');
+      // ui-polish-20261117f: the request never got accepted — roll the message
+      // back instead of letting it evaporate: drop the optimistic bubble and
+      // restore text+attachments into the composer (only if untouched since).
+      if(!requestAccepted){
+        userEl?.remove();
+        if(!input.value.trim() && !attachments.length){
+          input.value=text; resizeComposer();
+          attachments=currentAttachments; renderAttachments();
+          if(currentSid){try{input.value?localStorage.setItem(draftKey(currentSid),input.value):localStorage.removeItem(draftKey(currentSid));}catch(err){}}
+          toast('已退回输入框');
+        }
+      }
+    }
     if(pendingBootstrap&&!requestAccepted) saveLocalSessionState(sid,state).catch(()=>{});
     // HTTP 409 means an upstream task is already running; attach, don't send twice.
     if(String(e.message).includes('409') && currentAgent===agent && currentSid===sid) await resumeActiveJob(viewEpoch);
@@ -2539,6 +2740,7 @@ async function initApp(){
     if(!currentSid){const d=await api('/api/sessions',{method:'POST',body:'{}'});currentSid=d.session.id;}
     localStorage.setItem(agentSessionKey(currentAgent),currentSid);
     await loadSessions();await openSession(currentSid);if(!streaming)setStatus('就绪');
+    queueHydrate();   // ui-polish-20261117f: restore queued messages from a previous tab
     startSessionListPoll();   // login confirmed → keep sidebar + message cache live
   }catch(e){setStatus('连接失败');addNote('无法连接本机 Hermes API：'+e.message+'（检查本机 API 是否在 '+location.hostname+' 的网关后可用）');}
   finally{initBusy=false;}

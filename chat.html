@@ -396,6 +396,14 @@
   #maincol { position:relative; }
   #scrollBottom { position:absolute; left:50%; bottom:104px; transform:translateX(-50%); z-index:9; width:38px; height:38px; border-radius:50%; background:var(--scrollpill-bg); border:1px solid var(--toast-border); color:var(--text); font-size:17px; line-height:1; box-shadow:0 6px 20px #0007; padding:0; }
   #scrollBottom[hidden] { display:none; }
+  /* ui-polish-20261117f: "load earlier" pill for sessions beyond one page */
+  #loadEarlier { position:absolute; left:50%; top:12px; transform:translateX(-50%); z-index:9; height:30px; padding:0 14px; border-radius:15px; background:var(--scrollpill-bg); border:1px solid var(--toast-border); color:var(--text); font-size:12.5px; line-height:1; box-shadow:0 6px 20px #0007; cursor:pointer; }
+  #loadEarlier[hidden] { display:none; }
+  #loadEarlier:disabled { opacity:.6; cursor:default; }
+  /* ui-polish-20261117f: whole-window drag-and-drop upload overlay */
+  #dropzone { position:absolute; inset:0; z-index:30; display:flex; align-items:center; justify-content:center; background:var(--accent-a22); border:2px dashed var(--accent-hi); border-radius:10px; backdrop-filter:blur(1px); pointer-events:none; }
+  #dropzone[hidden] { display:none; }
+  #dropzone .dz-inner { padding:14px 26px; border-radius:10px; background:var(--panel); border:1px solid var(--accent-hi); color:var(--text); font-size:14px; box-shadow:0 10px 30px #0008; }
   #scrollBottom:hover { border-color:var(--accent-hi); background:var(--hover2); }
   @media (max-width:760px) { #scrollBottom { bottom:92px; } }
   .lightbox { position:fixed; inset:0; z-index:60; background:#000d; display:grid; place-items:center; padding:18px; cursor:zoom-out; }
@@ -526,6 +534,8 @@
   <div id="maincol">
     <main id="chat"></main>
     <button id="scrollBottom" type="button" title="回到底部" hidden>↓</button>
+    <button id="loadEarlier" type="button" title="加载更早的消息" hidden>↑ 加载更早</button>
+    <div id="dropzone" hidden><div class="dz-inner">松开鼠标上传文件</div></div>
     <div id="msgSearchBar" hidden><input id="msgSearchInput" placeholder="在本会话中查找…"><span id="msgSearchCount"></span><button id="msgSearchClose" class="ghost" type="button" title="关闭">✕</button></div>
     <footer>
       <div id="statusbar"></div>
