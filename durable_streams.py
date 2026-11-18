@@ -33,6 +33,7 @@ class StreamManager:
         self.changed = threading.Condition(self.lock)
         self.cancel_flags = {}
         self.upstreams = {}
+        self.run_ids = {}  # jid -> (run_id, agent): lets cancel interrupt the real turn
         with self._db() as db:
             os.chmod(self.db_path, 0o600)
             db.executescript("""
@@ -130,6 +131,7 @@ class StreamManager:
                 db.execute('UPDATE jobs SET status=?,error=?,updated=? WHERE id=?', (status, error[:500], time.time(), jid))
             self.cancel_flags.pop(jid, None)
             self.upstreams.pop(jid, None)
+            self.run_ids.pop(jid, None)
             self.changed.notify_all()
 
     def _worker(self, jid, agent, sid, request, flag):
@@ -164,6 +166,12 @@ class StreamManager:
                                 payload = {'text': '\n'.join(data)}
                             name = name or 'message'
                             self.emit(jid, name, payload)
+                            if name == 'run.started' and isinstance(payload, dict) and payload.get('run_id'):
+                                # Cancel must interrupt the real turn via /v1/runs/{id}/stop;
+                                # dropping the SSE socket alone never stops the agent (by design
+                                # the API server lets a disconnected turn finish and persist).
+                                with self.changed:
+                                    self.run_ids[jid] = (str(payload['run_id']), agent)
                             if name in ('run.completed', 'run.cancelled', 'run.failed'):
                                 final_event = name
                     if not final_event and time.monotonic() - last_push >= self.usage_interval:
@@ -216,6 +224,7 @@ class StreamManager:
             flag = self.cancel_flags.get(jid)
             if flag:
                 flag.set()
+                run = self.run_ids.get(jid)
                 # urllib responses may block in readline; closing their socket wakes them.
                 resp = self.upstreams.get(jid)
                 if resp is not None:
@@ -227,7 +236,27 @@ class StreamManager:
                     except (OSError, ValueError, AttributeError):
                         pass
                 self.changed.notify_all()
-            return flag is not None
+            else:
+                run = None
+        if run:
+            # Dropping the SSE socket is transport-only: the API server deliberately lets a
+            # disconnected turn finish and persist. Ask the run itself to stop, or the agent
+            # keeps burning tokens after the user pressed 停止.
+            threading.Thread(target=self._stop_upstream_run, args=(jid, run),
+                             daemon=True, name='hermes-stop-' + jid[:14]).start()
+        return flag is not None
+
+    def _stop_upstream_run(self, jid, run):
+        run_id, agent = run
+        try:
+            with self.request_fn('/v1/runs/' + urllib.parse.quote(run_id, safe='') + '/stop',
+                                 method='POST', body=b'{}', content_type='application/json',
+                                 agent_id=agent, timeout=5) as resp:
+                resp.read()
+        except Exception as exc:
+            self.emit(jid, 'run.stop_unconfirmed',
+                      {'error': f'{type(exc).__name__}: {str(exc)[:180]}',
+                       'note': '已断开显示流；上游回合可能仍在继续，可在 Hermes 会话中查看'})
 
     def events(self, jid, after=0):
         with self.lock, self._db() as db:

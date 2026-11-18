@@ -52,6 +52,8 @@ class Agent(http.server.BaseHTTPRequestHandler):
             self.send_header('Connection', 'close')
             self.end_headers()
             try:
+                self.wfile.write(f'event: run.started\ndata: {json.dumps({"run_id": "run_" + self.server.label})}\n\n'.encode())
+                self.wfile.flush()
                 for i in range(8):
                     message = f'event: assistant.delta\ndata: {json.dumps({"delta": self.server.label + str(i)})}\n\n'
                     self.wfile.write(message.encode())
@@ -63,6 +65,9 @@ class Agent(http.server.BaseHTTPRequestHandler):
                 pass
             self.close_connection=True
             return
+        if self.path.startswith('/v1/runs/') and self.path.endswith('/stop'):
+            self.server.stop_requests.append(self.path)
+            return self.send_json(200, {'run_id': self.path.split('/')[3], 'status': 'stopping'})
         self.send_json(404, {})
 
     def log_message(self, *args):
@@ -81,6 +86,7 @@ class GatewayTests(unittest.TestCase):
             p=port()
             srv=http.server.ThreadingHTTPServer(('127.0.0.1',p),Agent)
             srv.label=label
+            srv.stop_requests=[]
             threading.Thread(target=srv.serve_forever,daemon=True).start()
             cls.agents.append((srv,p))
         cls.port=port()
@@ -168,6 +174,25 @@ class GatewayTests(unittest.TestCase):
             later=r.read().decode()
         self.assertNotIn(f'id: {last}\n',later)
         self.assertIn('event: run.completed',later)
+
+    def test_cancel_posts_upstream_run_stop(self):
+        # The fake agent emits run.started with run_id run_one; cancelling mid-stream
+        # must POST /v1/runs/run_one/stop, not merely drop the SSE socket.
+        jid=self.request('/local/streams','POST',{'agent':'default','session_id':'stop-sid','request':{'message':'stop me'}})['job_id']
+        with self.request(f'/local/streams/events?job={jid}',raw=True) as r:
+            head=b''
+            while b'assistant.delta' not in head:
+                head+=r.readline()
+        res=self.request(f'/local/streams/{jid}/cancel','POST',{})
+        self.assertTrue(res['ok'])
+        deadline=time.time()+5
+        while time.time()<deadline and not self.agents[0][0].stop_requests:
+            time.sleep(.1)
+        self.assertEqual(self.agents[0][0].stop_requests,['/v1/runs/run_one/stop'])
+        with self.request(f'/local/streams/events?job={jid}',raw=True) as r:
+            replay=r.read().decode()
+        self.assertIn('event: run.cancelled',replay)
+        self.assertIsNone(self.request('/local/streams/active?agent=default&sid=stop-sid')['job'])
 
     def test_agent_url_validation(self):
         for url in ('http://10.0.0.4:8642', 'ftp://127.0.0.1:8', 'http://127.0.0.1:8/path', 'http://bad:pwd@localhost:8'):
