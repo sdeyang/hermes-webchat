@@ -1056,8 +1056,8 @@ async function fillRealReasoning(sid, tt, box){
     const r = last && last.reasoning ? String(last.reasoning) : '';
     if (r && r.trim()) {
       tt.textContent = r;
-      if (box) box.classList.remove('collapsed');   // surface the real thinking
-      if (atBottom()) chat.scrollTop = chat.scrollHeight;
+      // default stays collapsed (user rule 2026-11-19); only scroll if the user is already viewing it expanded
+      if (!box || !box.classList.contains('collapsed')) { if (atBottom()) chat.scrollTop = chat.scrollHeight; }
     }
   } catch(e) { /* non-fatal: leave the placeholder */ }
 }
@@ -2479,16 +2479,16 @@ async function attachStream(jobId, epoch, restoreUser=false){
             insertedUser=true;
           }else if(ev==='assistant.delta'&&j.delta){streamText+=j.delta;firstTok=true;addEstimatedOutput(j.delta);renderer.update(streamText);}
           else if(ev==='reasoning.delta'&&j.text){
-            if(!thinkTT){const r=makeThinkBox(msgEl,'');thinkTT=r.tt;thinkBox=r.box;}
+            if(!thinkTT){const r=makeThinkBox(msgEl,'',true);thinkTT=r.tt;thinkBox=r.box;}
             thinkTT.textContent+=j.text;
             if(atBottom()) chat.scrollTop=chat.scrollHeight;
           }
           else if(ev==='tool.progress'&&j.tool_name==='_thinking'){
-            if(!thinkTT){const r=makeThinkBox(msgEl,'思考中…');thinkTT=r.tt;thinkBox=r.box;}
+            if(!thinkTT){const r=makeThinkBox(msgEl,'思考中…',true);thinkTT=r.tt;thinkBox=r.box;}
           }else if(ev==='tool.started'){
             if(thinkTT&&thinkBox)thinkBox.classList.add('collapsed');
             toolNote.textContent='🔧 '+(j.tool_name||'工具')+(j.preview?'：'+String(j.preview).slice(0,80):'');
-            if(!liveTools){liveTools=document.createElement('details');liveTools.className='toolcalls';liveTools.open=true;
+            if(!liveTools){liveTools=document.createElement('details');liveTools.className='toolcalls';
               const sum=document.createElement('summary');sum.textContent='🔧 工具调用';liveTools.appendChild(sum);
               msgEl.appendChild(liveTools);}
             const item=liveToolItem(j); openTc.push({el:item,name:j.tool_name||'工具'}); liveTools.appendChild(item);
