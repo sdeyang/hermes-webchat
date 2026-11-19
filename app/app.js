@@ -982,6 +982,56 @@ function flashTitle(label){
   setTimeout(()=>{document.title=old;},6000);
 }
 
+// ---- tool-call detail blocks (args + results) ----
+// History: an assistant row carries tool_calls [{id, call_id, function:{name, arguments}}];
+// the matching role='tool' row carries the result under tool_call_id. Render both as one
+// collapsible block inside the .msg element (never inside .body — body is re-rendered while
+// streaming). Live: tool.started carries tool_name/preview/args; tool.completed/failed close it.
+function clipText(s, n){ s = String(s == null ? '' : s); return s.length > n ? s.slice(0, n) + '\n…（截断）' : s; }
+function argTextOf(c){
+  let a = (c && c.function && c.function.arguments) || '';
+  if (a && typeof a !== 'string') { try { a = JSON.stringify(a, null, 1); } catch(e) { a = String(a); } }
+  return a;
+}
+function buildToolCallsBlock(toolCalls, resMap){
+  if (!toolCalls || !toolCalls.length) return null;
+  const det = document.createElement('details');
+  det.className = 'toolcalls';
+  const sum = document.createElement('summary');
+  sum.textContent = '🔧 工具调用 ' + toolCalls.length + ' 次：' + toolCalls.map(c => (c.function && c.function.name) || '?').join('、');
+  det.appendChild(sum);
+  for (const c of toolCalls) {
+    const item = document.createElement('div'); item.className = 'tc-item';
+    const head = document.createElement('div'); head.className = 'tc-head';
+    head.textContent = '🔧 ' + ((c.function && c.function.name) || '?');
+    item.appendChild(head);
+    const args = argTextOf(c);
+    if (args) { const pre = document.createElement('pre'); pre.className = 'tc-args'; pre.textContent = clipText(args, 4000); item.appendChild(pre); }
+    let res = resMap.get(c.id); if (res == null) res = resMap.get(c.call_id);
+    if (res != null && String(res).trim()) {
+      const pre = document.createElement('pre'); pre.className = 'tc-res'; pre.textContent = clipText(res, 2500); item.appendChild(pre);
+    }
+    det.appendChild(item);
+  }
+  return det;
+}
+function toolResultMap(rows){
+  const m = new Map();
+  for (const r of rows) if (r && r.role === 'tool' && r.tool_call_id) m.set(r.tool_call_id, r.content);
+  return m;
+}
+// live per-call entry (appended as the turn runs)
+function liveToolItem(j){
+  const item = document.createElement('div'); item.className = 'tc-item';
+  const head = document.createElement('div'); head.className = 'tc-head';
+  head.textContent = '⏳ ' + (j.tool_name || '工具');
+  item.appendChild(head);
+  let args = j.args; if (args && typeof args !== 'string') { try { args = JSON.stringify(args); } catch(e) { args = String(args); } }
+  const body = (args && String(args).length >= String(j.preview || '').length) ? String(args) : String(j.preview || '');
+  if (body) { const pre = document.createElement('pre'); pre.className = 'tc-args'; pre.textContent = clipText(body, 4000); item.appendChild(pre); }
+  return item;
+}
+
 // ---- thinking (reasoning) box ----
 function makeThinkBox(msgEl, initialText='', startCollapsed=false){
   const box = document.createElement('div');
@@ -1268,6 +1318,7 @@ function rawContentOf(m){
 }
 async function paintTailRows(sid, rows, epoch){
   chat.querySelector('.welcome')?.remove();
+  const resMap = toolResultMap(rows);
   const rawRows = rows.map(rawContentOf);
   const allIds=[];
   for(const raw of rawRows) for(const id of attachmentIds(raw)) if(!allIds.includes(id)) allIds.push(id);
@@ -1299,6 +1350,7 @@ async function paintTailRows(sid, rows, epoch){
         const msgEl=addMsg('assistant',applyFileButtons(md(content),content)||'(工具调用)',tools,null,m.timestamp);
         bindFileButtons(msgEl);
         if(m.reasoning) makeThinkBox(msgEl,m.reasoning,true);
+        const tcb=buildToolCallsBlock(m.tool_calls,resMap); if(tcb) msgEl.parentElement.appendChild(tcb);
       }
     }
   }
@@ -2032,6 +2084,7 @@ loadEarlierBtn.onclick = async () => {
 function prependLoadedRows(sid, rows, epoch){
   const paint = ++_paintId;
   const alive = () => epoch === viewEpoch && paint === _paintId;
+  const resMap = toolResultMap(rows);
   const rawRows = rows.map(m=>{
     if(typeof m.content==='string') return m.content;
     if(Array.isArray(m.content)) return m.content.map(x=>x.type==='text'?x.text:(x.type==='image_url'?'[screenshot]':JSON.stringify(x))).join('\n');
@@ -2070,6 +2123,7 @@ function prependLoadedRows(sid, rows, epoch){
           const built=buildMsgEl('assistant',applyFileButtons(md(content),content)||'(工具调用)',tools,null,m.timestamp);
           bindRendered(built.d);
           if(m.reasoning) makeThinkBox(built.body,m.reasoning,true);
+          const tcb=buildToolCallsBlock(m.tool_calls,resMap); if(tcb) built.d.appendChild(tcb);
           box.appendChild(built.d);
         }
       }
@@ -2087,6 +2141,7 @@ let _paintId = 0;
 function renderLoadedRows(sid, rows, epoch){
   const paint = ++_paintId;
   const alive = () => epoch === viewEpoch && paint === _paintId;
+  const resMap = toolResultMap(rows);
   const lastUserRow=rows.slice().reverse().find(m=>m.role==='user');
   window.__lastLoadedUserTime=Number(lastUserRow?.timestamp||0);
   if(window.__lastLoadedUserTime>1e12)window.__lastLoadedUserTime/=1000;
@@ -2137,6 +2192,7 @@ function renderLoadedRows(sid, rows, epoch){
           const msgEl=addMsg('assistant',applyFileButtons(md(content),content)||'(工具调用)',tools,null,m.timestamp);
           bindFileButtons(msgEl);
           if(m.reasoning) makeThinkBox(msgEl,m.reasoning,true);
+          const tcb=buildToolCallsBlock(m.tool_calls,resMap); if(tcb) msgEl.parentElement.appendChild(tcb);
         }
       }
     };
@@ -2393,6 +2449,8 @@ async function attachStream(jobId, epoch, restoreUser=false){
   const body=addMsg('assistant','',null,null,Date.now()/1000);
   const renderer=makeStreamRenderer(body), msgEl=body.parentElement;
   let streamText='', thinkTT=null, thinkBox=null, cursor=0, done=false, retries=0, insertedUser=false;
+  // live tool-call ledger: one <details> on the .msg, one .tc-item per call, closed in order
+  let liveTools=null, openTc=[];
   const toolNote=addNote('⏳ Agent 正在处理…');
   // ui-polish-20261117: big self-hosted contexts can prefill for minutes; show
   // an elapsed clock until the first token so the page doesn't look frozen.
@@ -2420,11 +2478,25 @@ async function attachStream(jobId, epoch, restoreUser=false){
             chat.insertBefore(user,msgEl);
             insertedUser=true;
           }else if(ev==='assistant.delta'&&j.delta){streamText+=j.delta;firstTok=true;addEstimatedOutput(j.delta);renderer.update(streamText);}
+          else if(ev==='reasoning.delta'&&j.text){
+            if(!thinkTT){const r=makeThinkBox(msgEl,'');thinkTT=r.tt;thinkBox=r.box;}
+            thinkTT.textContent+=j.text;
+            if(atBottom()) chat.scrollTop=chat.scrollHeight;
+          }
           else if(ev==='tool.progress'&&j.tool_name==='_thinking'){
             if(!thinkTT){const r=makeThinkBox(msgEl,'思考中…');thinkTT=r.tt;thinkBox=r.box;}
           }else if(ev==='tool.started'){
             if(thinkTT&&thinkBox)thinkBox.classList.add('collapsed');
             toolNote.textContent='🔧 '+(j.tool_name||'工具')+(j.preview?'：'+String(j.preview).slice(0,80):'');
+            if(!liveTools){liveTools=document.createElement('details');liveTools.className='toolcalls';liveTools.open=true;
+              const sum=document.createElement('summary');sum.textContent='🔧 工具调用';liveTools.appendChild(sum);
+              msgEl.appendChild(liveTools);}
+            const item=liveToolItem(j); openTc.push({el:item,name:j.tool_name||'工具'}); liveTools.appendChild(item);
+          }else if(ev==='tool.completed'||ev==='tool.failed'){
+            const t=openTc.find(x=>x.name===(j.tool_name||'工具')&&x.head!=='done');
+            const headEl=t&&t.el.querySelector('.tc-head');
+            if(headEl)headEl.textContent=(ev==='tool.failed'?'❌ ':'✅ ')+(j.tool_name||'工具');
+            if(t)t.head='done';
           }else if(ev==='assistant.commentary'&&j.text){
             if(!j.already_streamed){streamText+=j.text+'\n';addEstimatedOutput(j.text+'\n');renderer.update(streamText);}
           }else if(ev==='run.failed' || ev==='gateway.interrupted'){
