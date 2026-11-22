@@ -300,6 +300,18 @@ logoutBtn.onclick = async () => {
 
 function setStatus(t){ statusEl.textContent = t; }
 function esc(s){ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+// copyfix-20261122: navigator.clipboard exists only in secure contexts (https/localhost).
+// Over LAN http it is undefined, so fall back to a hidden textarea + execCommand('copy').
+function copyText(t){
+  if(navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(t);
+  return new Promise((res,rej)=>{ try{
+    const ta=document.createElement('textarea'); ta.value=t; ta.readOnly=true;
+    ta.style.cssText='position:fixed;left:-9999px;top:0;opacity:0';
+    document.body.appendChild(ta); ta.focus(); ta.select();
+    const ok=document.execCommand('copy'); ta.remove();
+    ok?res():rej(new Error('execCommand copy failed'));
+  }catch(e){ rej(e); } });
+}
 function safeUrl(raw){
   try { const u=new URL(raw, location.href); return ['http:','https:','blob:'].includes(u.protocol) ? u.href : (raw.startsWith('data:image/') || raw.startsWith('data:audio/') || raw.startsWith('data:video/') ? raw : ''); } catch(e){return '';}
 }
@@ -513,7 +525,7 @@ async function bindFileButtons(root){
 }
 
 function bindRendered(root){
-  root.querySelectorAll('.copy-code').forEach(b=>b.onclick=()=>{const code=b.parentElement.nextElementSibling?.textContent||'';navigator.clipboard?.writeText(code).then(()=>{b.textContent='已复制';setTimeout(()=>b.textContent='复制',1200)});});
+  root.querySelectorAll('.copy-code').forEach(b=>b.onclick=()=>{const code=b.parentElement.nextElementSibling?.textContent||'';copyText(code).then(()=>{b.textContent='已复制';setTimeout(()=>b.textContent='复制',1200)},()=>{b.textContent='复制失败';setTimeout(()=>b.textContent='复制',1200)});});
   // ui-polish-20261117b: syntax highlight only explicit language-tagged blocks
   // (highlight.js vendored; guard for load failure / old cache pages).
   if(typeof hljs!=='undefined') root.querySelectorAll('pre code[class*="language-"]').forEach(el=>{ try{hljs.highlightElement(el);}catch(e){} });
@@ -683,7 +695,7 @@ function attachMsgActions(d, body, who){
   const bar=document.createElement('div'); bar.className='msg-actions'; bar.setAttribute('aria-hidden','true');
   const cp=document.createElement('button'); cp.className='ma'; cp.type='button'; cp.textContent='⧉'; cp.title='复制文本';
   cp.onclick=()=>{const t=(body.innerText||'').trim();if(!t)return;
-    (navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(()=>toast('已复制消息'),()=>toast('复制失败（浏览器限制）'));};
+    copyText(t).then(()=>toast('已复制消息'),()=>toast('复制失败（浏览器限制）'));};
   bar.appendChild(cp);
   if(who==='user'){
     const ed=document.createElement('button'); ed.className='ma'; ed.type='button'; ed.textContent='✎'; ed.title='编辑重发（原消息保留）';
