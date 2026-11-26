@@ -188,12 +188,12 @@ class HardeningTests(unittest.TestCase):
         # resolve returns the session pointer (authed)
         r = self.request('/local/session-link', 'POST', {'op': 'resolve', 'link': slug})
         self.assertEqual(r['sid'], 'sess-test-1')
-        # unknown slug: 404 page route + resolve error
-        try:
-            self.request('/zznotaslug', raw=True)
-            self.fail('expected 404')
-        except urllib.error.HTTPError as e:
-            self.assertEqual(e.code, 404)
+        # dead-but-slug-shaped path (revoked link / back-button to an old slug):
+        # the page is served so the browser lands in the chat, not on a JSON
+        # error blob; resolveSlugInUrl falls back to the normal open path.
+        with self.request('/zznotaslug', raw=True) as r:
+            self.assertEqual(r.status, 200)
+            self.assertIn('text/html', r.headers.get('Content-Type', ''))
         try:
             self.request('/local/session-link', 'POST', {'op': 'resolve', 'link': 'zznotaslug'})
             self.fail('expected 400')
@@ -205,13 +205,25 @@ class HardeningTests(unittest.TestCase):
             self.fail('expected 400')
         except urllib.error.HTTPError as e:
             self.assertEqual(e.code, 400)
-        # revoke_sid kills it: slug 404s afterwards
+        # revoke_sid kills the pointer: resolve errors, path still serves the page
         self.request('/local/session-link', 'POST', {'op': 'revoke_sid', 'sid': 'sess-test-1'})
         try:
-            self.request('/' + slug, raw=True)
-            self.fail('expected 404')
+            self.request('/local/session-link', 'POST', {'op': 'resolve', 'link': slug})
+            self.fail('expected 400')
         except urllib.error.HTTPError as e:
-            self.assertEqual(e.code, 404)
+            self.assertEqual(e.code, 400)
+        with self.request('/' + slug, raw=True) as r:
+            self.assertEqual(r.status, 200)
+
+    def test_non_slug_unknown_path_still_404(self):
+        # the page fallback is slug-SHAPED only: anything else keeps the JSON 404
+        for path in ('/nope', '/toolongslugpath12345678', '/chat/../etc', '/favicon.ico'):
+            with self.subTest(path=path):
+                try:
+                    self.request(path, raw=True)
+                    self.fail('expected 404')
+                except urllib.error.HTTPError as e:
+                    self.assertEqual(e.code, 404)
 
     def test_session_link_requires_auth(self):
         # a slug grants nothing: the CRUD API is cookie-gated

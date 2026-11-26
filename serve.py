@@ -1669,6 +1669,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 self.end_headers()
                 return
             return self._serve_chat_page()
+        # A slug-SHAPED but dead path (session deleted → link revoked, or the
+        # browser back/forward button re-visiting an old slug from history):
+        # serve the page instead of a raw JSON 404. resolveSlugInUrl fails
+        # gracefully and the app opens the normal session, so back-button
+        # navigation lands in the chat rather than on an error blob.
+        seg = urllib.parse.unquote(p).strip("/")
+        if "/" not in seg and SLUG_PATTERN.fullmatch(seg) and seg not in RESERVED_SEGMENTS:
+            return self._serve_chat_page()
         return self._json(404, {"error": "not found"})
 
     def do_POST(self):
