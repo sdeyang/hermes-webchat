@@ -2028,6 +2028,7 @@ async function openSession(sid){
   currentSid=sid;
   swapDraft(prevSid,sid);
   localStorage.setItem(agentSessionKey(currentAgent),sid);
+  syncSlugUrl(sid);   // address bar follows the session (sub-links)
   chat.innerHTML='';
   renderQueueStrip();   // ui-polish-20261117d: queue strip is per-session
   setMsgSearchVisible(false);
@@ -3051,10 +3052,35 @@ document.getElementById('agentForm').onsubmit=async e=>{
 let initBusy=false;
 // Per-session sub-links: mint (or reuse) a random root path for a session and
 // return the full URL. Idempotent server-side: same sid always gets one link.
+let _slugMode = /^\/([a-z0-9]{6,16})$/.test(location.pathname);
+const _slugBySid = new Map();
 async function copySessionLink(sid){
   const d = await api('/local/session-link', {method:'POST', body: JSON.stringify({op:'create', sid, agent: currentAgent})});
   if(!d || !d.link) throw new Error('网关未返回链接');
+  _slugBySid.set(sid, d.link);
   return location.origin + '/' + d.link;
+}
+// Keep the address bar pointing at the session actually displayed:
+// - tab opened at a slug, or already slug-tracking: switch to the session's
+//   slug, minting one on demand if it has none;
+// - plain /chat/ tab: only re-point when the session already HAS a slug
+//   (never mint behind the user's back); once tracking starts it sticks.
+async function syncSlugUrl(sid){
+  if(!sid) return;
+  try{
+    let slug=_slugBySid.get(sid);
+    if(!slug){
+      if(_slugMode){
+        const d=await api('/local/session-link',{method:'POST',body:JSON.stringify({op:'create',sid,agent:currentAgent})});
+        slug=(d&&d.link)||'';
+      }else{
+        const d=await api('/local/session-link?sid='+encodeURIComponent(sid)+'&agent='+encodeURIComponent(currentAgent));
+        slug=(d.links&&d.links[0])||'';
+      }
+      if(slug)_slugBySid.set(sid,slug);
+    }
+    if(slug&&location.pathname!='/'+slug){ history.replaceState(null,'','/'+slug); _slugMode=true; }
+  }catch(e){ /* URL is cosmetic; never break a session switch */ }
 }
 // Deep-link entry: the page opened at a slug URL (https://…/<slug>). Resolve it
 // to {sid, agent} and make initApp open that session instead of the default.
@@ -3073,6 +3099,8 @@ async function resolveSlugInUrl(){
       document.getElementById('sessionAgentName').textContent = agentName(agent);
     }
     currentSid = r.sid;
+    _slugMode = true;
+    _slugBySid.set(r.sid, m[1]);
   }catch(e){ /* dead or forged slug: fall back to the normal open path */ }
 }
 async function initApp(){
