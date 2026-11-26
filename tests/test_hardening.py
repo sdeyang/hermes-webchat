@@ -212,6 +212,52 @@ class HardeningTests(unittest.TestCase):
         except urllib.error.HTTPError as e:
             self.assertEqual(e.code, 401)
 
+    def test_open_redirect_for_new_tab(self):
+        # /open mints (or reuses) the sub-link and 302s to it
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+        jar = http.cookiejar.CookieJar()
+        noredirect = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPCookieProcessor(jar))
+        # log the bare opener in first
+        login = urllib.request.Request(f'http://127.0.0.1:{self.port}/auth/login', method='POST',
+                                       data=json.dumps({'key': 'testing-password'}).encode(),
+                                       headers={'Content-Type': 'application/json'})
+        noredirect.open(login, timeout=15).read()
+        # urllib raises 302 as HTTPError when redirect_request returns None
+        try:
+            noredirect.open(f'http://127.0.0.1:{self.port}/open?sid=sess-test-1', timeout=15)
+            self.fail('expected 302')
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 302)
+            loc = e.headers.get('Location')
+        self.assertRegex(loc or '', r'^/[a-z0-9]{10}$')
+        # idempotent: same sid -> same slug
+        try:
+            noredirect.open(f'http://127.0.0.1:{self.port}/open?sid=sess-test-1', timeout=15)
+            self.fail('expected 302')
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 302)
+            self.assertEqual(e.headers.get('Location'), loc)
+        # the slug actually serves the page
+        with self.request(loc, raw=True) as r:
+            self.assertEqual(r.status, 200)
+        # nonexistent session -> 404
+        try:
+            noredirect.open(f'http://127.0.0.1:{self.port}/open?sid=sess-missing', timeout=15)
+            self.fail('expected 404')
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 404)
+        # anonymous -> 401 (route grants nothing without the cookie)
+        try:
+            urllib.request.build_opener(_NoRedirect).open(
+                urllib.request.Request(f'http://127.0.0.1:{self.port}/open?sid=sess-test-1'), timeout=15)
+            self.fail('expected 401')
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 401)
+        # cleanup
+        self.request('/local/session-link', 'POST', {'op': 'revoke_sid', 'sid': 'sess-test-1'})
+
     # ---------- attachments: upload + Range resume ----------
     def test_upload_then_range_resume(self):
         blob = bytes((i * 37 + 11) & 0xFF for i in range(50_000))

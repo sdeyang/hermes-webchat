@@ -22,6 +22,12 @@ let agentCatalog = [];
 const agentSessionKey = agent => agent === 'default' ? 'hermes_active_session' : 'hermes_active_session_' + agent;
 const cacheScope = sid => currentAgent === 'default' ? sid : currentAgent + ':' + sid;
 let currentSid = localStorage.getItem(agentSessionKey(currentAgent)) || '';
+// Slug tabs (opened at https://…/<slug>, e.g. via Ctrl+click in a new tab):
+// the URL — not the shared localStorage pointer — pins this tab's session, so
+// tabs stay independent. True once the tab is on a slug URL (started there or
+// re-pointed by syncSlugUrl). The top-50 sidebar list, message cache warm-up
+// and tail poll still run in every tab, so all tabs share fresh data.
+let _slugMode = /^\/([a-z0-9]{6,16})$/.test(location.pathname);
 let viewEpoch = 0;
 let activeJob = null;
 let recoveryBusy = false;
@@ -1509,7 +1515,20 @@ function makeSessionItem(s){
     + '<button class="slink" type="button" title="复制会话子链接" aria-label="复制会话子链接">🔗</button>'
     + '<div class="st">' + esc(title.slice(0,40)) + '</div><div class="sm">'
     + (s.source==='api_server'?'网页':'telegram') + ' · ' + (s.message_count||0) + ' 条 · <span title="'+esc(fmtTime(s.last_active))+'">'+fmtAgo(s.last_active)+'</span></div>';
-  el.onclick = () => openSession(s.id);
+  const openNewTab = sid => {
+    // synthesized anchor click (inside the user gesture) = real browser
+    // "open in new tab": no popup-blocker issues; /open mints or reuses the
+    // session's sub-link and 302s the new tab onto it.
+    const a = document.createElement('a');
+    a.href = '/open?sid=' + encodeURIComponent(sid) + '&agent=' + encodeURIComponent(currentAgent);
+    a.target = '_blank'; a.rel = 'noopener';
+    document.body.appendChild(a); a.click(); a.remove();
+  };
+  el.onclick = ev => {
+    if (ev.ctrlKey || ev.metaKey) { ev.preventDefault(); openNewTab(s.id); return; }
+    openSession(s.id);
+  };
+  el.onauxclick = ev => { if (ev.button === 1) { ev.preventDefault(); openNewTab(s.id); } };
   // stopPropagation is load-bearing: without it the item's own onclick opens the session.
   el.querySelector('.sdel').onclick = ev => { ev.stopPropagation(); askDeleteSession(s.id, title); };
   el.querySelector('.smv').onclick = ev => { ev.stopPropagation(); openMoveDialog(s.id, title); };
@@ -2003,7 +2022,7 @@ async function doDeleteSession(sid){
       let next = entries[0] && entries[0].id;
       if (!next){ const r = await api('/api/sessions',{method:'POST',body:'{}'}); next = r.session.id; }
       currentSid = next;
-      localStorage.setItem(agentSessionKey(currentAgent), next);
+      if (!_slugMode) localStorage.setItem(agentSessionKey(currentAgent), next);
       await openSession(next);
       if (!streaming) setStatus('就绪');
     } catch(e){ /* leave the empty chat; 新会话 button still works */ }
@@ -2027,7 +2046,7 @@ async function openSession(sid){
   const prevSid=currentSid;   // ui-polish-20261117: draft swap needs the old sid
   currentSid=sid;
   swapDraft(prevSid,sid);
-  localStorage.setItem(agentSessionKey(currentAgent),sid);
+  if(!_slugMode) localStorage.setItem(agentSessionKey(currentAgent),sid);   // slug tabs pin via URL
   syncSlugUrl(sid);   // address bar follows the session (sub-links)
   chat.innerHTML='';
   renderQueueStrip();   // ui-polish-20261117d: queue strip is per-session
@@ -2699,7 +2718,7 @@ async function compactSession(manual=false){
     summary=summary.trim(); if(summary.length<80)throw new Error('压缩摘要为空或过短');
     const created=await api('/api/sessions',{method:'POST',body:'{}'}); const newSid=created.session.id;
     await saveLocalSessionState(newSid,{bootstrap:summary,pending:true,compacted_from:oldSid,created_at:Date.now()/1000});
-    autoCompactedSessions.add(oldSid); currentSid=newSid;localStorage.setItem(agentSessionKey(currentAgent),newSid);
+    autoCompactedSessions.add(oldSid); currentSid=newSid;if(!_slugMode)localStorage.setItem(agentSessionKey(currentAgent),newSid);
     // queued messages addressed to the old session belong to the continuing
     // conversation — carry them over so they aren't stranded in a closed tab
     let _carried=0;
@@ -3052,7 +3071,6 @@ document.getElementById('agentForm').onsubmit=async e=>{
 let initBusy=false;
 // Per-session sub-links: mint (or reuse) a random root path for a session and
 // return the full URL. Idempotent server-side: same sid always gets one link.
-let _slugMode = /^\/([a-z0-9]{6,16})$/.test(location.pathname);
 const _slugBySid = new Map();
 async function copySessionLink(sid){
   const d = await api('/local/session-link', {method:'POST', body: JSON.stringify({op:'create', sid, agent: currentAgent})});
@@ -3099,7 +3117,7 @@ async function resolveSlugInUrl(){
       document.getElementById('sessionAgentName').textContent = agentName(agent);
     }
     currentSid = r.sid;
-    _slugMode = true;
+    _slugMode = true;   // already true from the pathname regex; explicit for clarity
     _slugBySid.set(r.sid, m[1]);
   }catch(e){ /* dead or forged slug: fall back to the normal open path */ }
 }
@@ -3114,7 +3132,7 @@ async function initApp(){
       currentSid=mine.length?mine[0].id:'';
     }
     if(!currentSid){const d=await api('/api/sessions',{method:'POST',body:'{}'});currentSid=d.session.id;}
-    localStorage.setItem(agentSessionKey(currentAgent),currentSid);
+    if(!_slugMode) localStorage.setItem(agentSessionKey(currentAgent),currentSid);
     await loadSessions();await openSession(currentSid);if(!streaming)setStatus('就绪');
     queueHydrate();   // ui-polish-20261117f: restore queued messages from a previous tab
     startSessionListPoll();   // login confirmed → keep sidebar + message cache live

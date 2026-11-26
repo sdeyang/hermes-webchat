@@ -81,7 +81,7 @@ SLUG_PATTERN = re.compile(r"^[a-z0-9]{6,16}$")
 # single-segment root paths the gateway owns; a slug must never shadow them
 RESERVED_SEGMENTS = {"chat", "chat.html", "api", "app", "vendor", "local",
                      "media", "file", "file-ticket", "uploads", "auth",
-                     "favicon.ico"}
+                     "open", "favicon.ico"}
 # Auto-compaction storm guard, persisted across restarts (see _proxy_stream).
 COMPACT_GUARD_DB = os.path.join(DATA_DIR, "compact_guard.json")
 # 30d window: a stuck loop tab only leaks one real turn per window expiry
@@ -1425,6 +1425,29 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         except ValueError as e:
             return self._json(400, {"error": str(e)})
 
+    def _open_session_redirect(self, sid: str):
+        # Native "open in new tab" target (Ctrl+click / middle-click on a
+        # session row): mint or reuse the session's sub-link slug and 302 to
+        # it. Auth is required — the route grants nothing beyond the cookie.
+        if not self._require_auth():
+            return
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        agent = (q.get("agent") or ["default"])[0]
+        if not _session_exists(sid):
+            return self._json(404, {"error": "session not found"})
+        db = _links_load()
+        existing = _links_for_sid(db, sid, agent)
+        if existing:
+            slug = existing[0]
+        else:
+            slug = _links_new_slug(db)
+            db[slug] = {"sid": sid, "agent": agent, "created": time.time()}
+            _links_save(db)
+        self.send_response(302)
+        self.send_header("Location", "/" + slug)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _resolve_session_slug(self):
         # A single random segment at the domain root (e.g. /k7mq2xh4ta) is a
         # shareable pointer to a session: serve the same chat page and let the
@@ -1549,6 +1572,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._session_link_routes("GET")
         if p.startswith("/local/streams/"):
             return self._stream_routes("GET")
+        if p in ("/open", "/chat/open"):
+            # Ctrl+click / middle-click "open session in new tab" target.
+            q = urllib.parse.parse_qs(parsed.query)
+            return self._open_session_redirect((q.get("sid") or [""])[0])
         if p.startswith("/api/"):
             return self._proxy_api("GET")
         if p == "/local/attachments":
