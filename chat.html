@@ -446,14 +446,15 @@
 
   /* ui-polish-20261117b: pin/rename buttons, pinned marker, day separators,
     export button, highlight.js palette tweaks for our code blocks. */
-  .spin, .srn { position:absolute; display:inline-block; padding:2px 6px; font-size:11px; line-height:1.4; background:var(--card-bg); border:1px solid var(--border); border-radius:7px; color:var(--dim); cursor:pointer; z-index:2; opacity:0; pointer-events:none; transition:opacity .15s; }
+  .spin, .srn, .slink { position:absolute; display:inline-block; padding:2px 6px; font-size:11px; line-height:1.4; background:var(--card-bg); border:1px solid var(--border); border-radius:7px; color:var(--dim); cursor:pointer; z-index:2; opacity:0; pointer-events:none; transition:opacity .15s; }
   .spin { top:5px; right:62px; }
   .srn { top:5px; right:90px; }
-  .sitem:hover .spin, .sitem:hover .srn, .sitem:focus-within .spin, .sitem:focus-within .srn { opacity:1; pointer-events:auto; }
-  .spin:hover, .srn:hover { color:var(--accent-hi); border-color:var(--accent-hi); }
+  .slink { top:5px; right:118px; }
+  .sitem:hover .spin, .sitem:hover .srn, .sitem:hover .slink, .sitem:focus-within .spin, .sitem:focus-within .srn, .sitem:focus-within .slink { opacity:1; pointer-events:auto; }
+  .spin:hover, .srn:hover, .slink:hover { color:var(--accent-hi); border-color:var(--accent-hi); }
   .spin.on { color:var(--gold); }
   .sitem.pinned .st::before { content:'📌 '; font-size:10px; }
-  @media (hover:none) { .spin, .srn { opacity:1; pointer-events:auto; } .sitem .st, .sitem .sm { padding-right:118px; } }
+  @media (hover:none) { .spin, .srn, .slink { opacity:1; pointer-events:auto; } .sitem .st, .sitem .sm { padding-right:146px; } }
   .st-input { width:calc(100% - 120px); font-size:12.5px; font-weight:600; padding:2px 6px; border-radius:6px; background:var(--bg); color:var(--text); border:1px solid var(--accent-hi); }
   .day-sep { text-align:center; font-size:11px; color:var(--dim); margin:14px 0 8px; position:relative; }
   .day-sep::before, .day-sep::after { content:''; position:absolute; top:50%; width:calc(50% - 64px); height:1px; background:var(--border-soft,var(--border-soft)); }

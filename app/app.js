@@ -1506,6 +1506,7 @@ function makeSessionItem(s){
     // recency window, and we sort pinned first below).
     + '<button class="spin' + (s.pinned ? ' on' : '') + '" type="button" title="' + (s.pinned?'取消置顶':'置顶') + '" aria-label="置顶会话">📌</button>'
     + '<button class="srn" type="button" title="重命名会话" aria-label="重命名会话">✎</button>'
+    + '<button class="slink" type="button" title="复制会话子链接" aria-label="复制会话子链接">🔗</button>'
     + '<div class="st">' + esc(title.slice(0,40)) + '</div><div class="sm">'
     + (s.source==='api_server'?'网页':'telegram') + ' · ' + (s.message_count||0) + ' 条 · <span title="'+esc(fmtTime(s.last_active))+'">'+fmtAgo(s.last_active)+'</span></div>';
   el.onclick = () => openSession(s.id);
@@ -1519,6 +1520,14 @@ function makeSessionItem(s){
       .then(()=>{ s.pinned=!s.pinned; loadSessions(); toast(s.pinned?'已置顶':'已取消置顶'); })
       .catch(e=>{ addNote('置顶失败：'+e.message); })
       .finally(()=>{ btn.disabled=false; });
+  };
+  el.querySelector('.slink').onclick = ev => {
+    ev.stopPropagation();
+    const btn = ev.currentTarget; btn.disabled = true;
+    copySessionLink(s.id).then(link => copyText(link)
+      .then(() => toast('已复制子链接 ' + link), () => toast('链接已生成: ' + link + '（复制失败）')))
+      .catch(e => toast('生成链接失败: ' + e.message))
+      .finally(() => { btn.disabled = false; });
   };
   el.querySelector('.srn').onclick = ev => {
     ev.stopPropagation();
@@ -1975,6 +1984,8 @@ async function doDeleteSession(sid){
   await api('/api/sessions/'+encodeURIComponent(sid), {method:'DELETE'});
   // best-effort: clear the gateway-side compaction handoff state for this sid
   try { await saveLocalSessionState(sid, {}); } catch(e){}
+  // best-effort: retire any sub-links minted for this session
+  try { await api('/local/session-link', {method:'POST', body: JSON.stringify({op:'revoke_sid', sid, agent: currentAgent})}); } catch(e){}
   purgeSessionLocalData(sid);
   const wasCurrent = sid === currentSid;
   if (wasCurrent){
@@ -3038,10 +3049,37 @@ document.getElementById('agentForm').onsubmit=async e=>{
 };
 // init
 let initBusy=false;
+// Per-session sub-links: mint (or reuse) a random root path for a session and
+// return the full URL. Idempotent server-side: same sid always gets one link.
+async function copySessionLink(sid){
+  const d = await api('/local/session-link', {method:'POST', body: JSON.stringify({op:'create', sid, agent: currentAgent})});
+  if(!d || !d.link) throw new Error('网关未返回链接');
+  return location.origin + '/' + d.link;
+}
+// Deep-link entry: the page opened at a slug URL (https://…/<slug>). Resolve it
+// to {sid, agent} and make initApp open that session instead of the default.
+async function resolveSlugInUrl(){
+  const m = /^\/([a-z0-9]{6,16})$/.exec(location.pathname);
+  if(!m) return;
+  try{
+    const r = await api('/local/session-link', {method:'POST', body: JSON.stringify({op:'resolve', link: m[1]})});
+    if(!r || !r.sid) return;
+    const agent = r.agent || 'default';
+    if(agent !== currentAgent){
+      if(!agentCatalog.some(a=>a.id===agent)) return;   // link minted for an agent this page can't use
+      currentAgent = agent;
+      localStorage.setItem('hermes_active_agent', agent);
+      agentSelect.value = agent;
+      document.getElementById('sessionAgentName').textContent = agentName(agent);
+    }
+    currentSid = r.sid;
+  }catch(e){ /* dead or forged slug: fall back to the normal open path */ }
+}
 async function initApp(){
   if(initBusy||!authenticated)return; initBusy=true;
   try{
     await fetchAgents();
+    await resolveSlugInUrl();
     if(!currentSid){
       const d=await api('/api/sessions');
       const mine=sortSessions((d.data||[]).filter(s=>s.source==='api_server'));

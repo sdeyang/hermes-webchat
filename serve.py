@@ -68,6 +68,20 @@ GROUPS_LOCK = threading.RLock()
 GROUP_ID_PATTERN = re.compile(r"^grp_[A-Za-z0-9_-]{1,40}$")
 GROUPS_MAX = 12
 GROUP_NAME_MAX = 24
+# Per-session shareable sub-links: each session can be given a random
+# root-level path (https://…/<slug>) that serves the chat page and deep-links
+# into that session. The slug is a pointer only — every API call still needs
+# the login cookie, so a leaked link leaks nothing.
+SESSION_LINKS_DB = os.path.join(DATA_DIR, "session_links.json")
+SESSION_LINKS_LOCK = threading.RLock()
+SLUG_LEN = 10
+# no 0/o/1/i/l: links get read aloud and retyped
+SLUG_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+SLUG_PATTERN = re.compile(r"^[a-z0-9]{6,16}$")
+# single-segment root paths the gateway owns; a slug must never shadow them
+RESERVED_SEGMENTS = {"chat", "chat.html", "api", "app", "vendor", "local",
+                     "media", "file", "file-ticket", "uploads", "auth",
+                     "favicon.ico"}
 # Auto-compaction storm guard, persisted across restarts (see _proxy_stream).
 COMPACT_GUARD_DB = os.path.join(DATA_DIR, "compact_guard.json")
 # 30d window: a stuck loop tab only leaks one real turn per window expiry
@@ -325,6 +339,49 @@ def _groups_public(data: dict) -> list:
                     "count": cnt})
     out.sort(key=lambda g: (g["order"], g["name"]))
     return out
+
+
+# ---------- per-session sub-links (random root path -> session) ----------
+def _links_load() -> dict:
+    with SESSION_LINKS_LOCK:
+        db = _load_json(SESSION_LINKS_DB, {})
+    return {k: v for k, v in db.items() if isinstance(v, dict)} if isinstance(db, dict) else {}
+
+
+def _links_save(db: dict) -> None:
+    with SESSION_LINKS_LOCK:
+        _save_private_json(SESSION_LINKS_DB, db)
+
+
+def _links_for_sid(db: dict, sid: str, agent: str) -> list:
+    return [slug for slug, v in db.items()
+            if v.get("sid") == sid and str(v.get("agent", "default")) == agent]
+
+
+def _links_new_slug(db: dict) -> str:
+    while True:
+        slug = "".join(secrets.choice(SLUG_ALPHABET) for _ in range(SLUG_LEN))
+        if slug not in RESERVED_SEGMENTS and slug not in db:
+            return slug
+
+
+def _session_exists(sid: str) -> bool:
+    # Cheap existence check against the gateway's own session store, so a link
+    # can never be minted for a session that does not exist (or was deleted).
+    if not sid or len(sid) > 200:
+        return False
+    try:
+        con = sqlite3.connect("file:" + urllib.parse.quote(STATE_DB) + "?mode=ro",
+                              uri=True, timeout=3)
+    except sqlite3.Error:
+        return True  # store unreadable: don't block link creation
+    try:
+        row = con.execute("SELECT 1 FROM sessions WHERE id=? LIMIT 1", (sid,)).fetchone()
+        return row is not None
+    except sqlite3.Error:
+        return True
+    finally:
+        con.close()
 
 
 def _canonical(path: str) -> str:
@@ -1316,6 +1373,77 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         except (OSError, BrokenPipeError, ConnectionResetError):
             pass
 
+    def _session_link_routes(self, method: str):
+        # CRUD for per-session random sub-links (GET list / POST op).
+        if not self._require_auth():
+            return
+        if method == "GET":
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            sid = (q.get("sid") or [""])[0]
+            agent = (q.get("agent") or ["default"])[0]
+            db = _links_load()
+            if sid:
+                return self._json(200, {"links": _links_for_sid(db, sid, agent)})
+            return self._json(200, {"links": list(db.keys())})
+        try:
+            body = self._json_body()
+            op = str(body.get("op", "")).strip()
+            sid = str(body.get("sid", "")).strip()
+            agent = str(body.get("agent", "default") or "default")
+            db = _links_load()
+            if op == "create":
+                if not _session_exists(sid):
+                    raise ValueError("会话不存在（可能已被删除）")
+                existing = _links_for_sid(db, sid, agent)
+                if existing:
+                    return self._json(200, {"link": existing[0], "created": False})
+                slug = _links_new_slug(db)
+                db[slug] = {"sid": sid, "agent": agent, "created": time.time()}
+                _links_save(db)
+                return self._json(200, {"link": slug, "created": True})
+            if op == "revoke":
+                slug = str(body.get("link", "")).strip()
+                if db.pop(slug, None) is None:
+                    raise ValueError("链接不存在")
+                _links_save(db)
+                return self._json(200, {"revoked": slug})
+            if op == "revoke_sid":
+                gone = _links_for_sid(db, sid, agent)
+                for slug in gone:
+                    db.pop(slug, None)
+                if gone:
+                    _links_save(db)
+                return self._json(200, {"revoked": gone})
+            if op == "resolve":
+                slug = str(body.get("link", "")).strip()
+                entry = db.get(slug)
+                if not entry or not _session_exists(str(entry.get("sid", ""))):
+                    raise ValueError("链接不存在或会话已删除")
+                return self._json(200, {"sid": entry.get("sid"),
+                                        "agent": str(entry.get("agent", "default"))})
+            raise ValueError("unknown op")
+        except ValueError as e:
+            return self._json(400, {"error": str(e)})
+
+    def _resolve_session_slug(self):
+        # A single random segment at the domain root (e.g. /k7mq2xh4ta) is a
+        # shareable pointer to a session: serve the same chat page and let the
+        # page deep-link into the session. Auth is still cookie-gated — the
+        # slug itself grants nothing.
+        seg = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path).strip("/")
+        if "/" in seg or not SLUG_PATTERN.fullmatch(seg) or seg in RESERVED_SEGMENTS:
+            return None
+        entry = _links_load().get(seg)
+        if not entry:
+            return None
+        if not _session_exists(str(entry.get("sid", ""))):
+            # session deleted: retire the dead link right away
+            db = _links_load()
+            if db.pop(seg, None) is not None:
+                _links_save(db)
+            return None
+        return entry
+
     def _serve_chat_page(self):
         # chat.html must always be fresh, but "no-store" forced a full 143KB
         # transfer on every reload. no-cache + ETag keeps the revalidate-every-
@@ -1417,6 +1545,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._group_routes("GET")
         if p == "/local/search":
             return self._search_route()
+        if p == "/local/session-link":
+            return self._session_link_routes("GET")
         if p.startswith("/local/streams/"):
             return self._stream_routes("GET")
         if p.startswith("/api/"):
@@ -1456,6 +1586,19 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if p.startswith("/chat/app/"):
                 self.path = p[len("/chat"):] + ("?" + parsed.query if parsed.query else "")
             return self._serve_static("app", "no-cache")
+        # Per-session sub-links: a single random root segment (e.g. /k7mq2xh4ta)
+        # serves the chat page and the page deep-links into that session.
+        # Relative asset URLs resolve from / because the URL has no trailing
+        # slash; a trailing slash is redirected to the canonical form.
+        entry = self._resolve_session_slug()
+        if entry:
+            if p.endswith("/"):
+                self.send_response(302)
+                self.send_header("Location", p.rstrip("/"))
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            return self._serve_chat_page()
         return self._json(404, {"error": "not found"})
 
     def do_POST(self):
@@ -1480,6 +1623,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._file_ticket()
         if p == "/local/file-check":
             return self._file_check()
+        if p == "/local/session-link":
+            return self._session_link_routes("POST")
         if p.startswith("/api/"):
             return self._proxy_api("POST")
         self._json(404, {"error": "not found"})

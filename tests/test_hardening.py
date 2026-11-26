@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -54,9 +55,17 @@ class HardeningTests(unittest.TestCase):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         cls.srv = srv
         cls.port = port()
+        # state.db stand-in so _session_exists (sub-links) sees a known session
+        cls.state_db = cls.base / 'state.db'
+        con = sqlite3.connect(cls.state_db)
+        con.execute('CREATE TABLE sessions (id TEXT PRIMARY KEY)')
+        con.execute("INSERT INTO sessions VALUES ('sess-test-1')")
+        con.commit()
+        con.close()
         env = os.environ.copy()
         env.update({'HERMES_WEB_PORT': str(cls.port), 'API_SERVER_KEY': 'testing-upstream',
                     'HERMES_WEB_ACCESS_KEY': 'testing-password',
+                    'HERMES_STATE_DB': str(cls.state_db),
                     'HERMES_API_BASE': f'http://127.0.0.1:{p}',
                     'HERMES_WEB_LOG': '0'})
         cls.proc = subprocess.Popen([sys.executable, 'serve.py'], cwd=cls.base, env=env,
@@ -136,6 +145,72 @@ class HardeningTests(unittest.TestCase):
                     self.fail('expected 404')
                 except urllib.error.HTTPError as e:
                     self.assertEqual(e.code, 404)
+
+    # ---------- per-session sub-links ----------
+    def test_session_link_lifecycle(self):
+        # mint is idempotent per session
+        d = self.request('/local/session-link', 'POST', {'op': 'create', 'sid': 'sess-test-1'})
+        slug = d['link']
+        self.assertRegex(slug, r'^[a-z0-9]{10}$')
+        d2 = self.request('/local/session-link', 'POST', {'op': 'create', 'sid': 'sess-test-1'})
+        self.assertEqual(d2['link'], slug)
+        self.assertFalse(d2['created'])
+        # the slug serves the chat page at the domain root
+        with self.request('/' + slug, raw=True) as r:
+            self.assertEqual(r.status, 200)
+            self.assertIn('text/html', r.headers.get('Content-Type', ''))
+            body = r.read().decode()
+        self.assertIn('src="app/app.js"', body)
+        # trailing slash canonicalises to the bare slug
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+        noredirect = urllib.request.build_opener(_NoRedirect)
+        try:
+            noredirect.open(f'http://127.0.0.1:{self.port}/{slug}/', timeout=15)
+            self.fail('expected 302')
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 302)
+            self.assertEqual(e.headers.get('Location'), '/' + slug)
+        # resolve returns the session pointer (authed)
+        r = self.request('/local/session-link', 'POST', {'op': 'resolve', 'link': slug})
+        self.assertEqual(r['sid'], 'sess-test-1')
+        # unknown slug: 404 page route + resolve error
+        try:
+            self.request('/zznotaslug', raw=True)
+            self.fail('expected 404')
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 404)
+        try:
+            self.request('/local/session-link', 'POST', {'op': 'resolve', 'link': 'zznotaslug'})
+            self.fail('expected 400')
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 400)
+        # a link can never be minted for a nonexistent session
+        try:
+            self.request('/local/session-link', 'POST', {'op': 'create', 'sid': 'sess-missing'})
+            self.fail('expected 400')
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 400)
+        # revoke_sid kills it: slug 404s afterwards
+        self.request('/local/session-link', 'POST', {'op': 'revoke_sid', 'sid': 'sess-test-1'})
+        try:
+            self.request('/' + slug, raw=True)
+            self.fail('expected 404')
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 404)
+
+    def test_session_link_requires_auth(self):
+        # a slug grants nothing: the CRUD API is cookie-gated
+        anon = urllib.request.build_opener()
+        req = urllib.request.Request(f'http://127.0.0.1:{self.port}/local/session-link',
+                                     method='POST', data=b'{"op":"create","sid":"sess-test-1"}',
+                                     headers={'Content-Type': 'application/json'})
+        try:
+            anon.open(req, timeout=15)
+            self.fail('expected 401')
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 401)
 
     # ---------- attachments: upload + Range resume ----------
     def test_upload_then_range_resume(self):

@@ -184,7 +184,19 @@ def main():
                     dropped_assign += 1
         if changed:
             save_json(groups_db_path, groups_db)
-    logf(f"  => sessions deleted={ok} failed={fail} group_assign_dropped={dropped_assign}\n")
+    # session_links.json: retire sub-links whose session no longer exists
+    # (the gateway self-heals on visit, but the sidebar ✕ path is best-effort).
+    links_db_path = os.path.join(LOCAL_DATA, "session_links.json")
+    links_db = load_json(links_db_path, {})
+    dropped_links = 0
+    if isinstance(links_db, dict):
+        for slug in [slug for slug, v in links_db.items()
+                     if not isinstance(v, dict) or v.get("sid") not in live_ids]:
+            links_db.pop(slug)
+            dropped_links += 1
+        if dropped_links:
+            save_json(links_db_path, links_db)
+    logf(f"  => sessions deleted={ok} failed={fail} group_assign_dropped={dropped_assign} session_links_dropped={dropped_links}\n")
 
 
 if __name__ == "__main__":
