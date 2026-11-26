@@ -1436,6 +1436,15 @@ function startTailPoll(){ if(_tailTimer) clearInterval(_tailTimer); _tailTimer=s
 function stopTailPoll(){ if(_tailTimer){ clearInterval(_tailTimer); _tailTimer=null; } }
 
 // ---- sessions & groups ----
+// Shared "open in new tab" helper: a synthesized anchor click (inside the user
+// gesture) = real browser new tab, no popup-blocker issues. The gateway's
+// /open route mints or reuses the session's sub-link and 302s onto it.
+function openUrlNewTab(url){
+  const a = document.createElement('a');
+  a.href = url; a.target = '_blank'; a.rel = 'noopener';
+  document.body.appendChild(a); a.click(); a.remove();
+}
+const newTabOpenUrl = (qs) => '/open?' + qs + '&agent=' + encodeURIComponent(currentAgent);
 let groupData = {groups: [], assign: {}};
 async function fetchGroups(){
   try {
@@ -1515,15 +1524,7 @@ function makeSessionItem(s){
     + '<button class="slink" type="button" title="复制会话子链接" aria-label="复制会话子链接">🔗</button>'
     + '<div class="st">' + esc(title.slice(0,40)) + '</div><div class="sm">'
     + (s.source==='api_server'?'网页':'telegram') + ' · ' + (s.message_count||0) + ' 条 · <span title="'+esc(fmtTime(s.last_active))+'">'+fmtAgo(s.last_active)+'</span></div>';
-  const openNewTab = sid => {
-    // synthesized anchor click (inside the user gesture) = real browser
-    // "open in new tab": no popup-blocker issues; /open mints or reuses the
-    // session's sub-link and 302s the new tab onto it.
-    const a = document.createElement('a');
-    a.href = '/open?sid=' + encodeURIComponent(sid) + '&agent=' + encodeURIComponent(currentAgent);
-    a.target = '_blank'; a.rel = 'noopener';
-    document.body.appendChild(a); a.click(); a.remove();
-  };
+  const openNewTab = sid => openUrlNewTab(newTabOpenUrl('sid=' + encodeURIComponent(sid)));
   el.onclick = ev => {
     if (ev.ctrlKey || ev.metaKey) { ev.preventDefault(); openNewTab(s.id); return; }
     openSession(s.id);
@@ -1586,7 +1587,13 @@ function makeGroupHeader(kind, name, count, opts){
     + '<span class="gcount">' + count + '</span>';
   if (opts.groupId) {
     const gid = opts.groupId;
-    gh.querySelector('.gnew').onclick = ev => { ev.stopPropagation(); newSessionInGroup(gid); };
+    // Ctrl/Cmd+click the ＋: create the session server-side in this group and
+    // open it in a NEW tab (gateway /open?op=new); plain click stays in-tab.
+    gh.querySelector('.gnew').onclick = ev => {
+      ev.stopPropagation();
+      if (ev.ctrlKey || ev.metaKey) { ev.preventDefault(); openUrlNewTab(newTabOpenUrl('op=new&group=' + encodeURIComponent(gid))); return; }
+      newSessionInGroup(gid);
+    };
     gh.querySelector('.gup').onclick = ev => { ev.stopPropagation(); moveGroup(gid, -1); };
     gh.querySelector('.gdown').onclick = ev => { ev.stopPropagation(); moveGroup(gid, 1); };
     gh.querySelector('.gren').onclick = ev => {
@@ -2756,7 +2763,10 @@ document.getElementById('stop').onclick = async () => {
   catch(e){addNote('停止失败：'+e.message);}
   finally{document.getElementById('stop').disabled=false;}
 };
-document.getElementById('newchat').onclick = () => {
+document.getElementById('newchat').onclick = ev => {
+  // Ctrl/Cmd+click: new session in a NEW tab (gateway /open?op=new mints the
+  // slug and 302s); plain click keeps the in-tab behaviour.
+  if (ev.ctrlKey || ev.metaKey) { ev.preventDefault(); openUrlNewTab(newTabOpenUrl('op=new')); return; }
   newSession().catch(e=>addNote(e.message));
   if (window.innerWidth <= 760) document.getElementById('sidebar').classList.remove('open');
 };

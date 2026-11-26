@@ -27,10 +27,23 @@ def port():
 
 class Agent(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
+    created = 0
 
     def do_GET(self):
         payload = json.dumps({'data': []}).encode()
         self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_POST(self):
+        # stand-in for POST /api/sessions: hand back a fresh session id
+        length = int(self.headers.get('Content-Length', '0') or '0')
+        self.rfile.read(length) if length else b''
+        Agent.created += 1
+        payload = json.dumps({'session': {'id': f'sess-created-{Agent.created}'}}).encode()
+        self.send_response(201)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(payload)))
         self.end_headers()
@@ -257,6 +270,68 @@ class HardeningTests(unittest.TestCase):
             self.assertEqual(e.code, 401)
         # cleanup
         self.request('/local/session-link', 'POST', {'op': 'revoke_sid', 'sid': 'sess-test-1'})
+
+    def test_open_new_session_for_new_tab(self):
+        # /open?op=new creates a session via the upstream and 302s to a fresh slug
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+        jar = http.cookiejar.CookieJar()
+        noredirect = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPCookieProcessor(jar))
+        login = urllib.request.Request(f'http://127.0.0.1:{self.port}/auth/login', method='POST',
+                                       data=json.dumps({'key': 'testing-password'}).encode(),
+                                       headers={'Content-Type': 'application/json'})
+        noredirect.open(login, timeout=15).read()
+        # with a group: the session must land in the group's assign map
+        grp = self.request('/local/groups', 'POST', {'op': 'create', 'name': '新标签组'})
+        gid = grp['groups'][-1]['id']
+        try:
+            noredirect.open(f'http://127.0.0.1:{self.port}/open?op=new&group={gid}', timeout=15)
+            self.fail('expected 302')
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 302)
+            loc = e.headers.get('Location')
+        self.assertRegex(loc or '', r'^/[a-z0-9]{10}$')
+        # each op=new mints a NEW slug (not idempotent like sid mode)
+        try:
+            noredirect.open(f'http://127.0.0.1:{self.port}/open?op=new', timeout=15)
+            self.fail('expected 302')
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 302)
+            self.assertNotEqual(e.headers.get('Location'), loc)
+        # the links db knows both new sessions; check assignment + page serving
+        links = json.loads((self.base / '.localdata' / 'session_links.json').read_text())
+        slug1 = (loc or '').lstrip('/')
+        self.assertIn(slug1, links)
+        sid1 = links[slug1]['sid']
+        groups_db = json.loads((self.base / '.localdata' / 'groups.json').read_text())
+        self.assertEqual(groups_db['default']['assign'].get(sid1), gid)
+        # the slug serves the chat page once the session exists upstream
+        con = sqlite3.connect(self.state_db)
+        for v in links.values():
+            con.execute('INSERT OR IGNORE INTO sessions VALUES (?)', (v['sid'],))
+        con.commit()
+        con.close()
+        with self.request(loc, raw=True) as r:
+            self.assertEqual(r.status, 200)
+            self.assertIn('src="app/app.js"', r.read().decode())
+        # unknown group is tolerated (session still created)
+        try:
+            noredirect.open(f'http://127.0.0.1:{self.port}/open?op=new&group=grp_nosuch', timeout=15)
+            self.fail('expected 302')
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 302)
+        # anonymous -> 401
+        try:
+            urllib.request.build_opener(_NoRedirect).open(
+                urllib.request.Request(f'http://127.0.0.1:{self.port}/open?op=new'), timeout=15)
+            self.fail('expected 401')
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 401)
+        # cleanup: revoke the minted slugs and the temp group
+        for slug in links:
+            self.request('/local/session-link', 'POST', {'op': 'revoke', 'link': slug})
+        self.request('/local/groups', 'POST', {'op': 'delete', 'id': gid})
 
     # ---------- attachments: upload + Range resume ----------
     def test_upload_then_range_resume(self):

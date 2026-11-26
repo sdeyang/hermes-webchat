@@ -1448,6 +1448,44 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def _open_new_session(self, agent: str, group: str):
+        # Ctrl+click on "＋ 新会话" or a group header's ＋: create the session
+        # server-side (optionally assigned to the group, which also expands it),
+        # mint its sub-link and 302 the new tab straight onto it — same tab
+        # semantics as Ctrl+clicking an existing session row.
+        if not self._require_auth():
+            return
+        try:
+            with _backend_request("/api/sessions", method="POST", body=b"{}",
+                                  content_type="application/json",
+                                  agent_id=agent, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            sid = str((data.get("session") or {}).get("id", "")).strip()
+            if not sid:
+                raise RuntimeError("upstream returned no session id")
+        except ValueError:
+            return self._json(404, {"error": "Unknown Agent"})
+        except Exception as e:
+            return self._json(502, {"error": "新建会话失败", "detail": str(e)})
+        if group and GROUP_ID_PATTERN.fullmatch(group):
+            try:
+                gdata = _groups_load(agent)
+                g = next((x for x in gdata["groups"] if x["id"] == group), None)
+                if g:
+                    g["collapsed"] = False  # so the fresh chat is visible in the group
+                    gdata["assign"][sid] = group
+                    _groups_save(agent, gdata)
+            except Exception:
+                pass  # the session exists either way; grouping is cosmetic
+        db = _links_load()
+        slug = _links_new_slug(db)
+        db[slug] = {"sid": sid, "agent": agent, "created": time.time()}
+        _links_save(db)
+        self.send_response(302)
+        self.send_header("Location", "/" + slug)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _resolve_session_slug(self):
         # A single random segment at the domain root (e.g. /k7mq2xh4ta) is a
         # shareable pointer to a session: serve the same chat page and let the
@@ -1574,7 +1612,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._stream_routes("GET")
         if p in ("/open", "/chat/open"):
             # Ctrl+click / middle-click "open session in new tab" target.
+            # op=new creates a fresh session (optionally inside a group) and
+            # opens the new tab on it, instead of re-pointing at an existing sid.
             q = urllib.parse.parse_qs(parsed.query)
+            if (q.get("op") or [""])[0] == "new":
+                agent = (q.get("agent") or ["default"])[0]
+                return self._open_new_session(agent, (q.get("group") or [""])[0])
             return self._open_session_redirect((q.get("sid") or [""])[0])
         if p.startswith("/api/"):
             return self._proxy_api("GET")
