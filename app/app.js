@@ -804,10 +804,13 @@ function renderQueueStrip(){
   }
 }
 function flushQueue(){
-  // called when a run for the CURRENT session just ended; send() re-guards
+  // called when a run for the CURRENT session just ended (or the session was
+  // found idle by the tail poll / on open); send() re-guards
   // streaming/submitting itself, so a racing resume just re-queues once.
   const idx=_sendQueue.findIndex(q=>q.sid===currentSid);
   if(idx<0) return;
+  // never stomp a draft the user is typing right now — retry on the next idle tick
+  if(input.value.trim() || attachments.length) return;
   const [item]=_sendQueue.splice(idx,1);
   renderQueueStrip();
   queuePersist();
@@ -815,6 +818,7 @@ function flushQueue(){
   attachments=item.atts||[]; renderAttachments();
   send().catch(()=>{});
 }
+function queueHasFor(sid){ return _sendQueue.some(q=>q.sid===sid); }
 
 // ---- ui-polish-20261117d: in-session message search ----
 const msgSearchBar=document.getElementById('msgSearchBar');
@@ -1387,6 +1391,10 @@ async function pollOpenSessionTail(){
     }
     const d=await api('/api/sessions/'+encodeURIComponent(sid));
     if(epoch!==viewEpoch || sid!==currentSid || agent!==currentAgent) return;
+    // no active job anywhere for this session, yet something is queued →
+    // the run ended while this tab was detached (session switch / refresh /
+    // foreign run that already finished); flush instead of leaving ⏳ forever
+    if(!activeJob && !submitting && !compactionInProgress && queueHasFor(sid)) flushQueue();
     const mc=Number((d.session&&d.session.message_count)||0);
     if(_tailMc==null){ _tailMc=mc; return; }   // first sight of this session: baseline only
     if(mc===_tailMc) return;
@@ -2423,6 +2431,7 @@ function detachStream(){
   if(aborter) aborter.abort();
   aborter=null; activeJob=null; streaming=false; stopCtxPolling();
   document.getElementById('send').style.display='inline-block';
+  document.getElementById('send').textContent='发送';
   document.getElementById('stop').style.display='none';
   renderCtx();
 }
@@ -2472,7 +2481,9 @@ async function attachStream(jobId, epoch, restoreUser=false){
     const s=Math.round((Date.now()-t0)/1000);
     toolNote.textContent='⏳ Agent 正在处理…等待首字 '+s+'s'+(s>=60?'（大会话预填充较慢，属正常）':'');
   },1000);
-  document.getElementById('send').style.display='none';
+  // send stays visible during a run: clicking it (or Enter) enqueues the
+  // message instead of dropping it — hiding it left mobile with no queue entry
+  document.getElementById('send').textContent='排队';
   document.getElementById('stop').style.display='inline-block';
 
   setStatus('生成中…');statusbar.textContent='';startCtxPolling();renderCtx();
@@ -2672,6 +2683,11 @@ async function compactSession(manual=false){
     const created=await api('/api/sessions',{method:'POST',body:'{}'}); const newSid=created.session.id;
     await saveLocalSessionState(newSid,{bootstrap:summary,pending:true,compacted_from:oldSid,created_at:Date.now()/1000});
     autoCompactedSessions.add(oldSid); currentSid=newSid;localStorage.setItem(agentSessionKey(currentAgent),newSid);
+    // queued messages addressed to the old session belong to the continuing
+    // conversation — carry them over so they aren't stranded in a closed tab
+    let _carried=0;
+    for(const q of _sendQueue) if(q.sid===oldSid){ q.sid=newSid; _carried++; }
+    if(_carried){ renderQueueStrip(); queuePersist(); }
     resetCtx(); await openSession(newSid);
     addNote('✅ 已压缩到新会话。下一条真实消息会自动携带交接摘要一次，之后不再重复注入。');
     setStatus('压缩完成');
