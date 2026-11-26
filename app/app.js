@@ -816,7 +816,12 @@ function flushQueue(){
   queuePersist();
   input.value=item.text||''; resizeComposer();
   attachments=item.atts||[]; renderAttachments();
-  send().catch(()=>{});
+  // force=true: flushQueue already verified no run is active for this session.
+  // Without it, send() called from attachStream's finally sees the OUTER send's
+  // submitting flag still true and silently re-queues — the item then only
+  // flushes via the tail poll, which is blocked in hidden tabs (background tab /
+  // mobile screen off) => queued messages never sent.
+  send(true).catch(()=>{});
 }
 function queueHasFor(sid){ return _sendQueue.some(q=>q.sid===sid); }
 
@@ -2570,11 +2575,11 @@ async function attachStream(jobId, epoch, restoreUser=false){
   }
 }
 
-async function send(){
+async function send(force){
   const text=input.value.trim();
   if(!text&&!attachments.length)return;
   if(!authenticated){setStatus('⚠ 请先登录');document.getElementById('keyrow').classList.add('open');return;}
-  if(streaming||compactionInProgress||submitting){
+  if(force!==true && (streaming||compactionInProgress||submitting)){
     // ui-polish-20261117d: while a run is in flight, Enter queues the message
     // (per session, in-memory) instead of dropping it; flushed automatically
     // when that run ends.
@@ -2711,7 +2716,7 @@ async function maybeAutoCompact(){
 }
 compactBtn.onclick=()=>compactSession(true).catch(e=>addNote('压缩失败: '+e.message));
 
-document.getElementById('send').onclick = send;
+document.getElementById('send').onclick = () => send();
 document.getElementById('stop').onclick = async () => {
   if(!activeJob)return;
   const jid=activeJob;
