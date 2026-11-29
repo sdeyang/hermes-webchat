@@ -1538,10 +1538,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
-        try:
-            self.wfile.write(raw)
-        except BrokenPipeError:
-            pass
+        if self.command != "HEAD":  # HEAD responses must not carry a body
+            try:
+                self.wfile.write(raw)
+            except BrokenPipeError:
+                pass
 
     def _serve_static(self, root_name: str, cache_control: str):
         # Static assets under DIR/<root_name> only. translate_path confines to
@@ -1587,12 +1588,32 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", cache_control)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
-        try:
-            self.wfile.write(raw)
-        except BrokenPipeError:
-            pass
+        if self.command != "HEAD":  # HEAD responses must not carry a body
+            try:
+                self.wfile.write(raw)
+            except BrokenPipeError:
+                pass
 
     # ---------- HTTP verbs ----------
+    def do_HEAD(self):
+        # Mirror the do_GET route table WITHOUT a body. Never fall through to
+        # SimpleHTTPRequestHandler.do_HEAD: it stats the tree and would 200 +
+        # Content-Length/Last-Modified for serve.py, .localdata/*, chat.html
+        # (metadata leak; GET fail-closes these with 404).
+        parsed = urllib.parse.urlsplit(self.path)
+        p = parsed.path
+        if p in ("/", "/chat", "/chat/", "/chat.html"):
+            return self._serve_chat_page()
+        if p.startswith("/vendor/") or p.startswith("/chat/vendor/"):
+            if p.startswith("/chat/vendor/"):
+                self.path = p[len("/chat"):] + ("?" + parsed.query if parsed.query else "")
+            return self._serve_static("vendor", "public, max-age=31536000, immutable")
+        if p.startswith("/app/") or p.startswith("/chat/app/"):
+            if p.startswith("/chat/app/"):
+                self.path = p[len("/chat"):] + ("?" + parsed.query if parsed.query else "")
+            return self._serve_static("app", "no-cache")
+        return self._json(404, {"error": "not found"})
+
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
         p = parsed.path

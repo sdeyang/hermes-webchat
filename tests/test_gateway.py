@@ -81,6 +81,9 @@ class GatewayTests(unittest.TestCase):
         cls.base = Path(cls.temp.name)
         for name in ('serve.py', 'durable_streams.py', 'chat.html'):
             shutil.copy(SRC / name, cls.base / name)
+        for d in ('app', 'vendor'):  # page scripts/assets served by _serve_static
+            if (SRC / d).is_dir():
+                shutil.copytree(SRC / d, cls.base / d)
         cls.agents=[]
         for label in ('one', 'two'):
             p=port()
@@ -193,6 +196,23 @@ class GatewayTests(unittest.TestCase):
             replay=r.read().decode()
         self.assertIn('event: run.cancelled',replay)
         self.assertIsNone(self.request('/local/streams/active?agent=default&sid=stop-sid')['job'])
+
+    def test_head_fails_closed_on_denied_paths(self):
+        # HEAD must mirror GET's route table, not SimpleHTTPRequestHandler's
+        # filesystem fallthrough (which used to 200 + stat serve.py/.localdata).
+        for path in ('/serve.py', '/.localdata/access_key', '/chat/../../etc/passwd'):
+            try:
+                self.request(path, method='HEAD')
+                self.fail(f'HEAD {path} must not succeed')
+            except urllib.error.HTTPError as e:
+                self.assertEqual(e.code, 404, path)
+        resp = self.request('/chat/', method='HEAD', raw=True)
+        self.assertEqual(resp.status, 200)
+        self.assertIn("'self'", resp.headers.get('Content-Security-Policy', ''))
+        self.assertEqual(resp.read(), b'')
+        resp = self.request('/app/app.js', method='HEAD', raw=True)
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.read(), b'')
 
     def test_agent_url_validation(self):
         for url in ('http://10.0.0.4:8642', 'ftp://127.0.0.1:8', 'http://127.0.0.1:8/path', 'http://bad:pwd@localhost:8'):
