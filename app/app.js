@@ -52,11 +52,189 @@ reasoningEl.onchange = () => { localStorage.setItem('hermes_reasoning_effort', r
 updateEffortBadge();
 function currentEffort(){ return reasoningEl.value || ''; }
 
+// ---- model selection ----
+// The gateway /v1/models only exposes the virtual aggregate id ("hermes-agent"),
+// so the real provider catalog comes from /api/model/options (proxied by
+// serve.py as /local/models). Selecting a model sends model+provider+
+// require_model_lock on the chat request: the gateway persists the choice on
+// the session row (browser_model_lock) and later turns reuse it automatically
+// (the persisted lock is read back even when the body carries no model).
+const modelSelEl = document.getElementById('modelSel');
+const modelRefreshEl = document.getElementById('modelRefresh');
+const modelBadgeEl = document.getElementById('modelBadge');
+let modelCatalog = { model:'', provider:'', providers:[] };
+let _modelChoiceLocked = false;   // user picked a model this page visit: never auto-echo over it
+const _modelNameByProvider = new Map();   // provider slug -> Set(model ids)
+const _storedModel = new Map();           // sid -> model id stored on the session row
+
+function currentModelChoice(){
+  const v = modelSelEl ? (modelSelEl.value || '') : '';
+  if (!v) return null;
+  const [provider, ...rest] = v.split('::');
+  return { provider, model: rest.join('::') };
+}
+function updateModelBadge(){
+  if (!modelBadgeEl) return;
+  const c = currentModelChoice();
+  modelBadgeEl.textContent = c ? (c.model.length > 18 ? c.model.slice(0,17)+'…' : c.model) : '';
+  const gear = document.getElementById('settingsToggle');
+  if (gear){
+    let t = '设置 · 思考强度：' + EFFORT_NAMES[currentEffort()];
+    if (c) t += ' · 模型：' + c.model;
+    gear.title = t;
+  }
+}
+function rebuildModelSelect(){
+  if (!modelSelEl) return;
+  modelSelEl.innerHTML = '';
+  const def = document.createElement('option');
+  def.value = '';
+  def.textContent = modelCatalog.model ? ('默认（' + modelCatalog.model + '）') : '默认';
+  modelSelEl.appendChild(def);
+  for (const p of modelCatalog.providers || []){
+    const slug = p.slug || '';
+    if (!slug || !(p.models || []).length) continue;
+    _modelNameByProvider.set(slug, new Set(p.models));
+    const grp = document.createElement('optgroup');
+    grp.label = p.name || slug;
+    for (const m of p.models){
+      const o = document.createElement('option');
+      o.value = slug + '::' + m;
+      o.textContent = m;
+      grp.appendChild(o);
+    }
+    modelSelEl.appendChild(grp);
+  }
+  updateModelBadge();
+}
+async function loadModels({refresh=false, silent=true}={}){
+  if (!modelSelEl) return false;
+  try{
+    // agent-scoped: the model catalog belongs to the selected Agent's gateway
+    const qs = new URLSearchParams({agent: currentAgent});
+    if (refresh) qs.set('refresh', '1');
+    const d = await api('/local/models?' + qs.toString());
+    if (d && Array.isArray(d.providers)) modelCatalog = d;
+    rebuildModelSelect();
+    return true;
+  }catch(e){
+    if (!silent) addNote('模型列表加载失败：' + e.message);
+    return false;
+  }
+}
+// Echo the model stored on the session row (sessions.model) into the dropdown.
+// The stored model was already persisted by an earlier require_model_lock turn,
+// so we only DISPLAY it here — sending it again would rewrite the lock every
+// turn. Never overrides a choice the user made during this page visit.
+function echoSessionModel(sid){
+  if (!modelSelEl || !sid) return;
+  const stored = _storedModel.get(sid) || '';
+  if (!stored) return;
+  if (_modelChoiceLocked) return;
+  if (stored === (modelCatalog.model || '')) { modelSelEl.value = ''; updateModelBadge(); return; }
+  let val = '';
+  for (const [slug, names] of _modelNameByProvider){
+    if (names.has(stored)){ val = slug + '::' + stored; break; }
+  }
+  if (val && [...modelSelEl.options].some(o => o.value === val)){
+    modelSelEl.value = val;
+    updateModelBadge();
+  }
+}
+function setModelBadgeForRun(runtime){
+  // run.completed carries the effective runtime: keep the badge truthful even
+  // when the gateway fell back to a different model than requested.
+  const r = runtime || {};
+  if (r.model && modelBadgeEl) modelBadgeEl.textContent = r.model.length > 18 ? r.model.slice(0,17)+'…' : r.model;
+}
+// ---- context-window auto-follow (plan B) ----
+// The gateway session API exposes no context_window, so the ctx ring denominator
+// was a hardcoded default. Ask the gateway (/local/ctx-max) to probe the model's
+// own OpenAI-compatible endpoint for its real window and remember it per
+// 'provider::model'. Silently no-ops when the probe fails (endpoint down, no
+// api_url/key_env) — the meter then keeps the default denominator.
+const _ctxMaxInFlight = new Set();
+function effectiveModelChoice(){
+  // Same resolution the page uses when sending: the dropdown pick if the user
+  // chose one, else the session's stored model, else the gateway default.
+  const c = currentModelChoice();
+  if (c && c.model) return c;
+  const stored = currentSid ? (_storedModel.get(currentSid) || '') : '';
+  if (stored) return { provider:'', model: stored };
+  return (modelCatalog && modelCatalog.model) ? { provider:'', model: modelCatalog.model } : null;
+}
+function ctxMaxKeyFor(provider, model){
+  if (!model) return '';
+  if (!provider){
+    // session-stored / default model: resolve the provider from the catalog map
+    for (const [slug, names] of _modelNameByProvider){ if (names.has(model)){ provider = slug; break; } }
+  }
+  // provider may still be unknown (model not in any dropdown group): the key is
+  // just the model id; the backend resolves the provider from its own catalog.
+  return provider ? (provider + '::' + model) : model;
+}
+async function refreshCtxMaxFor(provider, model, {force=false}={}){
+  const key = ctxMaxKeyFor(provider, model);
+  if (!key) return;
+  if (!force && CTX_MODEL_MAX[key]) { _ctxMaxKey = key; return; }   // already known
+  if (_ctxMaxInFlight.has(key)) return;
+  _ctxMaxInFlight.add(key);
+  try{
+    const qs = new URLSearchParams({agent: currentAgent, provider, model});
+    const d = await api('/local/ctx-max?' + qs.toString());
+    const n = d && Number(d.context_length);
+    if (n > 0){
+      const realKey = (d.provider && d.provider !== provider) ? (d.provider + '::' + model) : key;
+      CTX_MODEL_MAX[realKey] = n; saveCtxModelMax();
+      // Adopt only when this probe's model IS the effective one (a background
+      // probe for the default model must not override a user's pick).
+      const cur = effectiveModelChoice();
+      const curKey = cur ? ctxMaxKeyFor(cur.provider, cur.model) : '';
+      if (curKey === key){ _ctxMaxKey = realKey; renderCtx(); }
+    }
+  }catch(e){ /* probe unavailable: keep the default denominator */ }
+  finally{ _ctxMaxInFlight.delete(key); }
+}
+// Adopt the per-model window for the currently effective model (and refresh the
+// ring). Called after the model is known: session open, user pick, run start.
+function syncCtxMaxToModel(){
+  const c = effectiveModelChoice();
+  if (!c) return;
+  const key = ctxMaxKeyFor(c.provider, c.model);
+  if (key && CTX_MODEL_MAX[key]){
+    if (_ctxMaxKey !== key){ _ctxMaxKey = key; renderCtx(); }
+    return;
+  }
+  refreshCtxMaxFor(c.provider, c.model);
+}
+if (modelSelEl){
+  modelSelEl.onchange = () => {
+    _modelChoiceLocked = true; updateModelBadge();
+    const c = currentModelChoice();
+    if (c && c.model){ _ctxMaxKey = ctxMaxKeyFor(c.provider, c.model); refreshCtxMaxFor(c.provider, c.model, {force:true}); }
+  };
+}
+if (modelRefreshEl){
+  modelRefreshEl.onclick = async () => {
+    modelRefreshEl.disabled = true; modelRefreshEl.textContent = '…';
+    await loadModels({refresh:true, silent:false});
+    modelRefreshEl.disabled = false; modelRefreshEl.textContent = '⟳';
+    if (currentSid) echoSessionModel(currentSid);
+  };
+}
+
 // ---- real-time context usage meter ----
 // The backend's last_input_tokens / last_output_tokens are authoritative when
 // available. During streaming we add a lightweight local token estimate so the
 // meter moves immediately instead of jumping only at run.completed.
 const CTX_MAX_DEFAULT = Number(localStorage.getItem('hermes_ctx_max') || 262144);
+// Per-model context-window overrides fetched from the gateway's /local/ctx-max
+// probe (which asks the model's own OpenAI-compatible endpoint). Keyed by
+// 'provider::model'; survives reloads so the ring denominator is right on the
+// very first paint after a restart.
+const CTX_MODEL_MAX = (()=>{ try{ const o=JSON.parse(localStorage.getItem('hermes_ctx_model_max')||'{}'); return (o && typeof o==='object' && !Array.isArray(o))?o:{}; }catch(e){ return {}; } })();
+let _ctxMaxKey = '';   // 'provider::model' the current override belongs to
+function saveCtxModelMax(){ try{ localStorage.setItem('hermes_ctx_model_max', JSON.stringify(CTX_MODEL_MAX)); }catch(e){} }
 const ctxMeter = document.getElementById('ctxmeter');
 const ctxRingFg = document.getElementById('ctxringfg');
 const CTX_RING_C = 75.4; // 2π·r, r=12 — must match stroke-dasharray in the SVG
@@ -110,12 +288,16 @@ function contextUsed(){
   if (ctxState.promptTokens == null) return null;
   return Math.max(0, ctxState.promptTokens + (ctxState.outputTokens||0));
 }
+function effectiveCtxMax(){
+  const o = _ctxMaxKey ? CTX_MODEL_MAX[_ctxMaxKey] : null;
+  return (o && o > 0) ? o : CTX_MAX_DEFAULT;
+}
 function saveCtxState(){
   if (!currentSid) return;
   const payload = {
     promptTokens:ctxState.promptTokens, outputTokens:ctxState.outputTokens,
     maxTokens:ctxState.maxTokens, exactPrompt:ctxState.exactPrompt,
-    exactOutput:ctxState.exactOutput, directTotal:ctxState.directTotal
+    exactOutput:ctxState.exactOutput, directTotal:ctxState.directTotal, ctxMaxKey:_ctxMaxKey
   };
   localStorage.setItem('hermes_ctx_state_' + cacheScope(currentSid), JSON.stringify(payload));
   // backward compatibility with the old one-number cache
@@ -133,22 +315,23 @@ function restoreCtxState(sid){
       const v=JSON.parse(raw);
       ctxState.promptTokens=num(v.promptTokens); ctxState.outputTokens=num(v.outputTokens)||0;
       let _m=num(v.maxTokens); if(_m===240000)_m=null; // migrate away the old 240k default
-      ctxState.maxTokens=_m||CTX_MAX_DEFAULT; ctxState.exactPrompt=!!v.exactPrompt;
+      ctxState.maxTokens=_m||effectiveCtxMax(); ctxState.exactPrompt=!!v.exactPrompt;
       ctxState.exactOutput=!!v.exactOutput; ctxState.directTotal=num(v.directTotal);
+      _ctxMaxKey = (typeof v.ctxMaxKey==='string' && v.ctxMaxKey) ? v.ctxMaxKey : '';
       ctxState.backendPromptMarker=ctxState.exactPrompt ? ctxState.promptTokens : null;
       renderCtx(); return true;
     }
   } catch(e){}
   const old=num(localStorage.getItem('hermes_ctx_' + cacheScope(sid)));
   if (old != null) {
-    ctxState.promptTokens=old; ctxState.outputTokens=0; ctxState.maxTokens=CTX_MAX_DEFAULT;
+    ctxState.promptTokens=old; ctxState.outputTokens=0; ctxState.maxTokens=effectiveCtxMax();
     ctxState.exactPrompt=false; ctxState.exactOutput=false; ctxState.directTotal=null;
     renderCtx(); return true;
   }
   return false;
 }
 function resetCtx(){
-  ctxState.promptTokens=null; ctxState.outputTokens=0; ctxState.maxTokens=CTX_MAX_DEFAULT;
+  ctxState.promptTokens=null; ctxState.outputTokens=0; ctxState.maxTokens=effectiveCtxMax();
   ctxState.exactPrompt=false; ctxState.exactOutput=false; ctxState.directTotal=null;
   ctxState.backendPromptMarker=null; renderCtx();
 }
@@ -159,12 +342,12 @@ function renderCtx(){
     if (ctxState.outputTokens > 0) {
       ctxMeter.style.display='flex'; ctxMeter.classList.add('estimate'); ctxMeter.classList.remove('danger');
       setCtxRing(0,'var(--ok)'); ctxTok.textContent='…';
-      ctxMax.textContent=fmtTok(Math.max(1, ctxState.maxTokens||CTX_MAX_DEFAULT));
+      ctxMax.textContent=fmtTok(Math.max(1, effectiveCtxMax()));
       ctxMeter.title='上下文统计中… · 本轮输出 ≈' + fmtTok(ctxState.outputTokens);
     } else { ctxMeter.style.display='none'; setCtxRing(0,'var(--ok)'); compactBtn.style.display='none'; }
     return;
   }
-  const max=Math.max(1, ctxState.maxTokens||CTX_MAX_DEFAULT);
+  const max=Math.max(1, effectiveCtxMax());
   const pctRaw=used/max*100, pct=Math.min(100, Math.max(0, pctRaw));
   ctxMeter.style.display='flex';
   const exactTotal = ctxState.directTotal != null || (ctxState.exactPrompt && ctxState.exactOutput);
@@ -1402,6 +1585,11 @@ async function pollOpenSessionTail(){
     }
     const d=await api('/api/sessions/'+encodeURIComponent(sid));
     if(epoch!==viewEpoch || sid!==currentSid || agent!==currentAgent) return;
+    // Track the session's stored model for the dropdown echo (see echoSessionModel).
+    const sm=(d.session&&d.session.model)||'';
+    if(sm)_storedModel.set(sid,sm);
+    echoSessionModel(sid);
+    syncCtxMaxToModel();
     // no active job anywhere for this session, yet something is queued →
     // the run ended while this tab was detached (session switch / refresh /
     // foreign run that already finished); flush instead of leaving ⏳ forever
@@ -2060,6 +2248,14 @@ async function openSession(sid){
   setMsgSearchVisible(false);
   if(!restoreCtxState(sid)) resetCtx();
   refreshContextUsage({silent:true});
+  // Fetch the session's stored model so the ctx ring can follow the model's
+  // REAL context window (plan B). Non-blocking: the probe is fire-and-forget.
+  api('/api/sessions/'+encodeURIComponent(sid)).then(d=>{
+    if(epoch!==viewEpoch || sid!==currentSid) return;
+    const sm=(d.session&&d.session.model)||'';
+    if(sm){ _storedModel.set(sid,sm); echoSessionModel(sid); }
+    syncCtxMaxToModel();
+  }).catch(()=>{});
   try{
     // Cache-first: paint from IndexedDB immediately (快速打开), then verify the
     // tail against the API and re-render only if rows actually changed.
@@ -2573,6 +2769,9 @@ async function attachStream(jobId, epoch, restoreUser=false){
             renderer.update(streamText,true);appendRunNote(body,'⏹ 已停止');setStatus('已停止');done=true;
           }else if(ev==='run.completed'){
             renderer.update(streamText,true);
+            setModelBadgeForRun(j.runtime);   // effective provider/model from the run
+            if(j.runtime&&j.runtime.model&&sid)_storedModel.set(sid,j.runtime.model);
+            if(j.runtime&&j.runtime.model){ _ctxMaxKey=ctxMaxKeyFor(j.runtime.provider||'',j.runtime.model); refreshCtxMaxFor(j.runtime.provider||'',j.runtime.model,{force:true}); }
             const u=j.usage||{}, inTok=u.input_tokens||u.prompt_tokens||0, outTok=u.output_tokens||u.completion_tokens||0;
             const beforeOut=ctxState.outputTokens,got=applyUsage(u,{allowSamePrompt:true});
             if(got.out==null){ctxState.outputTokens=beforeOut;ctxState.exactOutput=false;renderCtx();}
@@ -2671,7 +2870,20 @@ async function send(force){
   for(const a of currentAttachments) if(a.previewUrl) URL.revokeObjectURL(a.previewUrl);
 
   const effort=currentEffort(),sendBody={message:msg}; if(effort)sendBody.model_options={reasoning_effort:effort};
-  const sid=currentSid, agent=currentAgent;
+  // model choice: sending model+provider+require_model_lock makes the gateway
+  // persist the pick on the session row (browser_model_lock). The lock is only
+  // sent while the user has an explicit selection; the persisted lock then
+  // carries later turns on its own (see echoSessionModel).
+  const modelChoice=currentModelChoice();
+  const sid=currentSid;
+  if(modelChoice){
+    sendBody.model=modelChoice.model;
+    if(modelChoice.provider)sendBody.provider=modelChoice.provider;
+    sendBody.require_model_lock=true;
+    if(sid)_storedModel.set(sid,modelChoice.model);
+    _ctxMaxKey=ctxMaxKeyFor(modelChoice.provider,modelChoice.model);
+  }
+  const agent=currentAgent;
   let requestAccepted=false;
   try {
     const result=await api('/local/streams',{method:'POST',body:JSON.stringify({agent,session_id:sid,request:sendBody,user_preview:text || (currentAttachments.length?'（附件）':'')})});
@@ -2741,7 +2953,7 @@ async function compactSession(manual=false){
 async function maybeAutoCompact(){
   if(!autoCompactEl.checked||streaming||compactionInProgress||!currentSid||autoCompactedSessions.has(currentSid))return;
   if(loadCompactGuard()[currentSid])return; // persisted 6h cooldown survives reloads
-  const used=contextUsed(),max=ctxState.maxTokens||CTX_MAX_DEFAULT;if(used==null||used/max*100<AUTO_COMPACT_THRESHOLD)return;
+  const used=contextUsed(),max=effectiveCtxMax();if(used==null||used/max*100<AUTO_COMPACT_THRESHOLD)return;
   const sid=currentSid; autoCompactedSessions.add(sid);
   try{await compactSession(false);}catch(e){
     // No re-arm: failed auto-compaction stays suppressed for this session and,
@@ -3013,6 +3225,7 @@ async function switchAgent(agent){
   chat.innerHTML='';slist.innerHTML='';resetCtx();
   searchQuery=''; ssearch.value=''; sclear.hidden=true; serverResults=null;
   clearHistorySessions();   // 历史对话 is per-agent; snapshots of the old agent are meaningless here
+  loadModels();   // model catalog is per-agent: reload it for the new gateway
   try{
     const d=await api('/api/sessions');
     if(currentAgent!==agent)return;
@@ -3135,6 +3348,7 @@ async function initApp(){
   if(initBusy||!authenticated)return; initBusy=true;
   try{
     await fetchAgents();
+    loadModels();   // non-blocking: the catalog fills the dropdown when ready
     await resolveSlugInUrl();
     if(!currentSid){
       const d=await api('/api/sessions');

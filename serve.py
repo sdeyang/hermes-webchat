@@ -219,8 +219,269 @@ def _agent(agent_id: str) -> dict:
     return found
 
 
+# Chat-model filter for the dropdown. The gateway catalog is a raw config dump
+# and includes entries that cannot serve a chat completion: file-path "models"
+# (an unloaded .gguf on a remote llama-server), embedding-only models, and the
+# Mixture-of-Agents aggregator (needs underlying provider sources that are not
+# configured here — selecting it fails at send time). Offering any of these
+# means a selection that 404s, so strip them here and drop any provider left
+# without models.
+_EMBEDDING_HINTS = ("embedding", "embed-", "bge-", "e5-", "nomic-embed")
+# Provider slugs that are aggregators / virtual models, not directly callable.
+_NON_CHAT_PROVIDER_SLUGS = frozenset({"moa"})
+
+
+def _is_chat_model(name: str) -> bool:
+    n = (name or "").strip()
+    if not n:
+        return False
+    low = n.lower()
+    # File-path style entries are not resolvable model ids on the wire.
+    if n.startswith("/") or n.endswith((".gguf", ".safetensors", ".bin", ".ckpt", ".pt")):
+        return False
+    if any(h in low for h in _EMBEDDING_HINTS):
+        return False
+    return True
+
+
+def _filter_chat_models(data: dict) -> dict:
+    out = dict(data)
+    providers = []
+    for p in data.get("providers", []):
+        if not isinstance(p, dict):
+            continue
+        if (p.get("slug") or "") in _NON_CHAT_PROVIDER_SLUGS:
+            continue
+        models = [m for m in (p.get("models") or []) if _is_chat_model(m)]
+        if not models:
+            continue
+        q = dict(p)
+        q["models"] = models
+        providers.append(q)
+    out["providers"] = providers
+    return out
+
+
 def _agent_public(a: dict) -> dict:
     return {"id": a["id"], "name": a["name"], "base": a["base"], "configured": bool(a.get("key")), "is_default": a["id"] == "default"}
+
+
+# ---------- model context-window probe (plan B: ask the model endpoint) ----------
+# The gateway session API exposes no context_window field, so the ctx meter's
+# denominator is a hardcoded default. This probe reads the REAL context window
+# from the model's own OpenAI-compatible endpoint (llama-server /v1/models
+# returns max_model_len / context_length / meta.n_ctx). It only ever runs
+# server-side inside the gateway: the provider API key is resolved from
+# ~/.hermes/.env (key_env) and never leaves this process or the JSON reply.
+_ENV_CACHE = {"ts": 0.0, "vals": None}
+_ENV_CACHE_LOCK = threading.Lock()
+_ENV_CACHE_TTL = 60.0
+
+
+def _hermes_env_vars() -> dict:
+    """Parse ~/.hermes/.env (KEY=*** lines) with a 60s TTL cache."""
+    now = time.time()
+    with _ENV_CACHE_LOCK:
+        if _ENV_CACHE["vals"] is not None and now - _ENV_CACHE["ts"] < _ENV_CACHE_TTL:
+            return _ENV_CACHE["vals"]
+    vals = {}
+    try:
+        with open(os.path.expanduser("~/.hermes/.env"), "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:]
+                name, sep, val = line.partition("=")
+                if sep and name.strip():
+                    vals[name.strip()] = val.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    with _ENV_CACHE_LOCK:
+        _ENV_CACHE["ts"] = now
+        _ENV_CACHE["vals"] = vals
+    return vals
+
+
+def _context_len_from_payload(data) -> int | None:
+    """Extract a sane context-window size from an OpenAI-compatible /v1/models payload."""
+    rows = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return None
+    for m in rows:
+        if not isinstance(m, dict):
+            continue
+        meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
+        limit = m.get("limit") if isinstance(m.get("limit"), dict) else {}
+        status = m.get("status") if isinstance(m.get("status"), dict) else {}
+        if str(status.get("value") or "").lower() not in ("", "loaded"):
+            continue
+        for v in (m.get("max_model_len"), m.get("context_length"), m.get("max_context_length"),
+                  meta.get("n_ctx"), limit.get("context")):
+            if v is None:
+                continue
+            try:
+                n = int(v)
+            except (TypeError, ValueError):
+                continue
+            if 1024 <= n <= 100_000_000:
+                return n
+    return None
+
+
+def _resolve_provider_for_model(catalog, model: str):
+    """Find the provider slug whose model list contains `model` (first match)."""
+    providers = catalog.get("providers") if isinstance(catalog, dict) else None
+    for p in providers if isinstance(providers, list) else []:
+        if isinstance(p, dict) and model in (p.get("models") or []):
+            return str(p.get("slug") or "")
+    return ""
+
+
+def _current_endpoint_provider(catalog):
+    """The is_current user-config provider that has an api_url (probe fallback).
+
+    Used when the model is not listed under any provider (e.g. a stale
+    default_model that the endpoint no longer loads): the endpoint's context
+    window is a property of the loaded model set, so probing the current
+    endpoint still yields the right n_ctx.
+    """
+    providers = catalog.get("providers") if isinstance(catalog, dict) else None
+    for p in providers if isinstance(providers, list) else []:
+        if isinstance(p, dict) and p.get("is_current") and p.get("is_user_defined") \
+                and str(p.get("api_url") or p.get("base_url") or "").strip():
+            return str(p.get("slug") or "")
+    return ""
+
+
+def _probe_model_context(agent_id: str, provider_slug: str, model: str):
+    """Return (context_length, source, provider) for a catalog model.
+
+    provider_slug may be empty: the provider is then resolved from the gateway
+    catalog (first provider whose model list contains `model`). source is
+    'probe' on success; never raises.
+    """
+    try:
+        with _backend_request("/api/model/options", agent_id=agent_id, timeout=15) as resp:
+            catalog = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        return None, f"catalog unavailable: {e}", provider_slug
+    if not provider_slug:
+        provider_slug = _resolve_provider_for_model(catalog, model)
+        if not provider_slug:
+            # Model not listed under any provider (stale default_model etc.):
+            # fall back to the current endpoint provider — its loaded model set
+            # determines n_ctx, and the probe below matches on the model id.
+            provider_slug = _current_endpoint_provider(catalog)
+    providers = catalog.get("providers") if isinstance(catalog, dict) else None
+    prov = None
+    for p in providers if isinstance(providers, list) else []:
+        if isinstance(p, dict) and (p.get("slug") or "") == provider_slug:
+            prov = p
+            break
+    if prov is None:
+        return None, "provider not in catalog", provider_slug
+    api_url = str(prov.get("api_url") or prov.get("base_url") or "").strip()
+    # The gateway catalog does not expose key_env; read it from config.yaml.
+    # config.yaml is the single source of truth for provider credentials.
+    key_env = _config_provider_key_env(provider_slug)
+    key = ""
+    if key_env:
+        key = os.environ.get(key_env, "").strip() or _hermes_env_vars().get(key_env, "").strip()
+    if not api_url or not key:
+        return None, "provider has no api_url/key_env", provider_slug
+    # Strip a trailing /v1 so /v1/models works whether api_url already ends
+    # with /v1 or not. The key never leaves this process.
+    base = api_url.rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    req = urllib.request.Request(base + "/v1/models", method="GET",
+                                 headers={"Authorization": "Bearer " + key, "Accept-Encoding": "identity"})
+    try:
+        with NO_REDIRECT_OPENER.open(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        return None, f"probe failed: {e}", provider_slug
+    rows = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return None, "unexpected probe payload", provider_slug
+    for m in rows:
+        if isinstance(m, dict) and (m.get("id") or "") == model:
+            n = _context_len_from_payload({"data": [m]})
+            if n:
+                return n, "probe", provider_slug
+    # Exact model not loaded on the endpoint: take the window of any loaded
+    # model on the same endpoint (n_ctx is a property of the loaded set).
+    if not provider_slug:
+        # model-only lookup already failed everywhere; nothing more to try
+        return None, "model not in probe payload", provider_slug
+    n = _context_len_from_payload(data)
+    if n:
+        return n, "probe-endpoint", provider_slug
+    return None, "model not in probe payload", provider_slug
+
+
+_CONFIG_CACHE = {}
+_CONFIG_CACHE_LOCK = threading.Lock()
+
+
+def _config_provider_key_env(provider_slug: str) -> str:
+    """Read providers.<slug>.key_env from ~/.hermes/config.yaml (per-slug cache).
+
+    The gateway /api/model/options catalog does not expose key_env, so we read
+    it directly from the config file. This is a read-only operation; the key
+    VALUE is never stored here — only the env var NAME. PyYAML is used when
+    available; a regex fallback keeps serve.py working on stdlib-only boxes.
+    """
+    with _CONFIG_CACHE_LOCK:
+        if provider_slug in _CONFIG_CACHE:
+            return _CONFIG_CACHE[provider_slug]
+    result = ""
+    cfg_path = os.path.expanduser("~/.hermes/config.yaml")
+    try:
+        import yaml
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f)
+        providers = cfg.get("providers") if isinstance(cfg, dict) else None
+        if isinstance(providers, dict):
+            entry = providers.get(provider_slug)
+            if isinstance(entry, dict):
+                result = str(entry.get("key_env") or "").strip()
+    except ImportError:
+        # stdlib fallback: find the "  <slug>:" line inside the providers:
+        # block, then the key_env: line within its indented block.
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            lines = []
+        in_providers = False
+        in_entry = False
+        for line in lines:
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+            if not stripped or stripped.startswith("#"):
+                continue
+            if indent == 0:
+                in_providers = stripped == "providers:"
+                in_entry = False
+                continue
+            if not in_providers:
+                continue
+            if indent == 2 and stripped.endswith(":"):
+                in_entry = stripped[:-1] == provider_slug
+                continue
+            if in_entry and indent > 2 and ":" in stripped:
+                name, _, val = stripped.partition(":")
+                if name.strip() == "key_env":
+                    result = val.strip().strip('"').strip("'")
+                    break
+    except Exception:
+        pass
+    with _CONFIG_CACHE_LOCK:
+        _CONFIG_CACHE[provider_slug] = result
+    return result
 
 
 def _validate_agent_url(raw: str) -> str:
@@ -728,6 +989,81 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._json(200, {"ok": True, "agent": _agent_public(_agent(aid))})
         except (ValueError, TypeError) as exc:
             self._json(400, {"error": str(exc)})
+
+    # ---------- model catalog (proxy of the gateway /api/model/options) ----------
+    # Keyed by agent id: each Agent points at its own gateway, so its catalog
+    # must not be served from another Agent's cache entry.
+    _MODEL_CACHE = {}
+    _MODEL_CACHE_LOCK = threading.Lock()
+
+    def _model_routes(self):
+        if not self._require_auth():
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        q = urllib.parse.parse_qs(parsed.query)
+        refresh = (q.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
+        agent_id = (q.get("agent") or ["default"])[0]
+        try:
+            _agent(agent_id)
+        except ValueError:
+            return self._json(404, {"error": "Unknown Agent"})
+        now = time.time()
+        with Handler._MODEL_CACHE_LOCK:
+            cached = Handler._MODEL_CACHE.get(agent_id)
+            if not refresh and cached and now - cached["ts"] < 30:
+                return self._json(200, cached["data"])
+        try:
+            with _backend_request("/api/model/options", agent_id=agent_id, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            return self._json(502, {"error": "model options unavailable", "detail": str(e)})
+        if not isinstance(data, dict) or "providers" not in data:
+            return self._json(502, {"error": "unexpected model options payload"})
+        data = _filter_chat_models(data)
+        with Handler._MODEL_CACHE_LOCK:
+            Handler._MODEL_CACHE[agent_id] = {"ts": now, "data": data}
+        return self._json(200, data)
+
+    # ---------- model context-window route (plan B probe) ----------
+    # GET /local/ctx-max?agent=&provider=&model=  →  {"context_length": N, "source": "probe"}
+    # The page calls this whenever the effective model changes so the ctx ring
+    # denominator follows the model's REAL window instead of CTX_MAX_DEFAULT.
+    # Results are cached per (agent, provider, model) for 10 minutes; a failed
+    # probe is cached for 60s so a dead endpoint is not hammered.
+    _CTX_CACHE = {}
+    _CTX_CACHE_LOCK = threading.Lock()
+
+    def _ctx_routes(self):
+        if not self._require_auth():
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        q = urllib.parse.parse_qs(parsed.query)
+        agent_id = (q.get("agent") or ["default"])[0]
+        provider = (q.get("provider") or [""])[0].strip()
+        model = (q.get("model") or [""])[0].strip()
+        refresh = (q.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
+        if not model:
+            return self._json(400, {"error": "model 参数必填"})
+        try:
+            _agent(agent_id)
+        except ValueError:
+            return self._json(404, {"error": "Unknown Agent"})
+        key = (agent_id, provider, model)
+        now = time.time()
+        if not refresh:
+            with Handler._CTX_CACHE_LOCK:
+                hit = Handler._CTX_CACHE.get(key)
+            if hit and now - hit["ts"] < (600 if hit.get("ok") else 60):
+                return self._json(200, hit["body"])
+        n, source, resolved_provider = _probe_model_context(agent_id, provider, model)
+        ok = n is not None
+        body = {"context_length": n, "source": source if ok else "unavailable",
+                "provider": resolved_provider, "model": model}
+        if not ok:
+            body["reason"] = source
+        with Handler._CTX_CACHE_LOCK:
+            Handler._CTX_CACHE[key] = {"ts": now, "ok": ok, "body": body}
+        return self._json(200 if ok else 404, body)
 
     # ---------- durable streams ----------
     def _stream_routes(self, method: str):
@@ -1627,6 +1963,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._group_routes("GET")
         if p == "/local/search":
             return self._search_route()
+        if p == "/local/models":
+            return self._model_routes()
+        if p == "/local/ctx-max":
+            return self._ctx_routes()
         if p == "/local/session-link":
             return self._session_link_routes("GET")
         if p.startswith("/local/streams/"):
