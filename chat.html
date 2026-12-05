@@ -18,6 +18,8 @@
   button.danger { background:var(--danger); }
   button:disabled { opacity:.5; cursor:default; }
   #reasoning { background:var(--bg); border:1px solid var(--border); color:var(--text); border-radius:6px; padding:5px 8px; font-size:12px; cursor:pointer; }
+  #modelSel { background:var(--bg); border:1px solid var(--border); color:var(--text); border-radius:6px; padding:5px 8px; font-size:12px; cursor:pointer; max-width:220px; }
+  #modelRefresh { padding:2px 7px; font-size:11px; }
   .effort-badge { font-size:10px; font-weight:700; margin-left:3px; color:var(--effort); }
   .layout { flex:1; display:flex; min-height:0; }
   #sidebar { width:250px; border-right:1px solid var(--border); background:var(--panel); display:flex; flex-direction:column; }
@@ -265,6 +267,7 @@
   #input { min-height:52px; height:52px; max-height:180px; border-radius:13px; background:var(--border); border-color:var(--input-border); padding:13px 15px; line-height:1.5; }
   #input:focus { border-color:var(--focus); outline:none; box-shadow:0 0 0 3px var(--hi-a22); }
   #reasoning { border-radius:8px; min-height:32px; background:var(--border); padding:5px 8px; }
+  #modelSel { border-radius:8px; min-height:32px; background:var(--border); padding:5px 8px; max-width:170px; }
   #attach,#send,#stop { min-height:44px; border-radius:11px; }
   #send { padding:10px 19px; }
   #menu { border-radius:10px; padding:7px 11px; }
@@ -306,7 +309,7 @@
   /* Connection manager & visual polish – retains the existing VS Code dark palette. */
   /* (tokens consolidated into the master block above) */
   #logout { white-space:nowrap; flex-shrink:0; }
-  @media (max-width:760px) { #keyrow.open { flex-wrap:wrap; } #keyrow .compact-setting { flex:1; } #logout { margin-left:auto; } #effortSetting { justify-content:space-between; } }
+  @media (max-width:760px) { #keyrow.open { flex-wrap:wrap; } #keyrow .compact-setting { flex:1; } #logout { margin-left:auto; } #effortSetting, #modelSetting { justify-content:space-between; } }
   header { gap:12px; padding-inline:20px; }
   header .dot { transition:background .2s; }
   header .dot.offline { background:var(--danger-soft); box-shadow:0 0 0 4px var(--danger-soft-a18); }
@@ -535,7 +538,7 @@
   <button id="themeToggle" class="ghost" aria-label="切换深浅主题" title="切换深浅主题">🌗</button>
   <button id="msgSearchBtn" class="ghost" aria-label="在本会话中查找" title="在本会话中查找">🔍</button>
   <button id="exportChat" class="ghost" aria-label="导出当前会话为 Markdown" title="导出当前会话为 Markdown">⤓</button>
-  <button id="settingsToggle" class="ghost" aria-label="连接与安全设置" title="连接与安全设置">⚙<span id="effortBadge" class="effort-badge"></span></button>
+  <button id="settingsToggle" class="ghost" aria-label="连接与安全设置" title="连接与安全设置">⚙<span id="effortBadge" class="effort-badge"></span><span id="modelBadge" class="effort-badge"></span></button>
   <div id="keyrow">
     <input id="apikey" type="password" autocomplete="off" placeholder="访问口令（仅登录时使用，不保存于浏览器）">
     <button id="savekey" class="ghost">登录</button>
@@ -548,6 +551,12 @@
         <option value="xhigh">极高</option>
         <option value="none">关闭</option>
       </select>
+    </label>
+    <label class="compact-setting" id="modelSetting">模型
+      <select id="modelSel" title="模型（对本会话后续请求生效）">
+        <option value="">默认</option>
+      </select>
+      <button id="modelRefresh" class="ghost" type="button" title="刷新模型列表" style="padding:2px 7px;font-size:11px">⟳</button>
     </label>
     <button id="logout" class="ghost" style="display:none">退出</button>
   </div>
