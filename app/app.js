@@ -11,6 +11,7 @@ const slist = document.getElementById('slist');
 const attrow = document.getElementById('attrow');
 const logoutBtn = document.getElementById('logout');
 const autoCompactEl = document.getElementById('autocompact');
+const notifyDoneEl = document.getElementById('notifyDone');
 const compactBtn = document.getElementById('compactBtn');
 let authenticated = false;
 // Migration: older builds stored the real Hermes API key in localStorage. This
@@ -453,6 +454,38 @@ function markCompactAttempt(sid){const m=loadCompactGuard();m[sid]=Date.now();tr
 const savedAutoCompact=localStorage.getItem('hermes_auto_compact');
 autoCompactEl.checked = savedAutoCompact == null ? true : savedAutoCompact === '1';
 autoCompactEl.onchange = () => localStorage.setItem('hermes_auto_compact', autoCompactEl.checked ? '1' : '0');
+
+// ---- desktop notification on completion (2026-12-05) ----
+// When this tab is in the background and a reply finishes, pop a desktop
+// Notification (in addition to the existing title flash). Permission is
+// requested inside the checkbox's change handler (a user gesture).
+const NOTIFY_DONE_KEY='hermes_notify_done';
+const savedNotifyDone=localStorage.getItem(NOTIFY_DONE_KEY);
+notifyDoneEl.checked = savedNotifyDone === '1';   // default OFF until granted
+notifyDoneEl.onchange = async () => {
+  if(!notifyDoneEl.checked){ localStorage.setItem(NOTIFY_DONE_KEY,'0'); return; }
+  if(!('Notification' in window)){ toast('该浏览器不支持桌面通知'); notifyDoneEl.checked=false; return; }
+  if(Notification.permission!=='granted'){
+    let p='denied';
+    try{ p=await Notification.requestPermission(); }catch(e){}
+    if(p!=='granted'){ toast('通知权限未授予，已取消勾选'); notifyDoneEl.checked=false; localStorage.setItem(NOTIFY_DONE_KEY,'0'); return; }
+  }
+  localStorage.setItem(NOTIFY_DONE_KEY,'1');
+  toast('已开启回复完成桌面通知');
+};
+function notifyEnabled(){ return notifyDoneEl.checked && ('Notification' in window) && Notification.permission==='granted'; }
+function sessionTitleFor(sid){
+  const s=_lastSessionItems.find(x=>x.id===sid);
+  return (s&&s.title)||'';
+}
+function notifyDone(label,body){
+  if(!notifyEnabled() || !document.hidden) return;   // visible tab: the page itself is the reminder
+  try{
+    const n=new Notification(label,{ body:body||'', tag:'hermes-run-done' });
+    n.onclick=()=>{ try{ window.focus(); }catch(e){} try{ n.close(); }catch(e){} };
+    setTimeout(()=>{ try{ n.close(); }catch(e){} }, 12000);
+  }catch(e){}
+}
 
 async function authStatus(){
   try {
@@ -1496,18 +1529,19 @@ const TAIL_POLL_MS = 10000;
 let _tailMc = null;      // last message_count seen for the open session
 let _tailMaxId = 0;      // newest row id currently painted in the open view
 let _tailBusy = false;
+let _tailNotifMc = null;   // message_count already announced via desktop notification
 let _tailSuppressUntil = 0; // after a stream this tab painted itself, the DB may
                             // lag the bubbles; don't let the tail re-append them
 function dayKeyOf(ts){ if(!ts)return ''; const d=new Date(ts*1000); return d.getFullYear()+'-'+d.getMonth()+'-'+d.getDate(); }
 let _lastDayKey = '';    // day divider state of the CURRENT view (tail appends)
-function tailBaseline(rows){ _tailMaxId = (rows && rows.length) ? (Number(rows[rows.length-1].id)||0) : 0; _tailMc = null; _lastDayKey = ''; }
+function tailBaseline(rows){ _tailMaxId = (rows && rows.length) ? (Number(rows[rows.length-1].id)||0) : 0; _tailMc = null; _tailNotifMc = null; _lastDayKey = ''; }
 // After a stream this tab watched ends, the persisted rows match the bubbles
 // already on screen — re-baseline WITHOUT appending (no duplicate bubbles).
 function tailResyncAfterStream(sid){
   if(!sid) return;
   _tailBusy=true;
   _tailSuppressUntil=Date.now()+15000;   // the just-painted rows may not be in the DB yet
-  const apply=(r)=>{ if(r && sid===currentSid){ _tailMaxId=(Number(r.rows[r.rows.length-1]&&r.rows[r.rows.length-1].id)||0); _tailMc=null; } };
+  const apply=(r)=>{ if(r && sid===currentSid){ _tailMaxId=(Number(r.rows[r.rows.length-1]&&r.rows[r.rows.length-1].id)||0); _tailMc=null; _tailNotifMc=null; } };
   syncSessionCache(sid,false).then(apply).catch(()=>{
     setTimeout(()=>{ syncSessionCache(sid,false).then(apply).catch(()=>{
       // double failure: never append blindly (that would duplicate this
@@ -1566,7 +1600,34 @@ async function paintTailRows(sid, rows, epoch){
   }
 }
 async function pollOpenSessionTail(){
-  if(!authenticated || !currentSid || _tailBusy || streaming || compactionInProgress || document.hidden) return;
+  if(!authenticated || !currentSid || _tailBusy || streaming || compactionInProgress) return;
+  if(document.hidden){
+    // hidden tab: no repaint traffic, but if desktop notifications are on, do a
+    // cheap message_count check so turns that land from OTHER entry points
+    // (Telegram / cron / another tab / direct API) still raise a notification.
+    // Own runs are already notified by attachStream's finally.
+    // IMPORTANT: never write _tailMc here — the visible path must still see the
+    // delta and repaint when the tab comes back; dedup uses _tailNotifMc.
+    if(!notifyEnabled()) return;
+    _tailBusy=true;
+    const sid=currentSid, epoch=viewEpoch, agent=currentAgent;
+    try{
+      const d=await api('/api/sessions/'+encodeURIComponent(sid));
+      if(epoch!==viewEpoch || sid!==currentSid || agent!==currentAgent) return;
+      const mc=Number((d.session&&d.session.message_count)||0);
+      if(_tailNotifMc==null){ _tailNotifMc=mc; return; } // baseline, don't announce pre-existing rows
+      if(mc>_tailNotifMc && Date.now()>=_tailSuppressUntil){
+        // only announce when the newest row is the assistant reply (the user
+        // row landing from elsewhere must not fake a "reply finished")
+        const last=await api('/api/sessions/'+encodeURIComponent(sid)+'/messages?order=latest&limit=1').catch(()=>null);
+        const row=(last&&last.data&&last.data[0])||null;
+        if(row && row.role==='assistant') notifyDone('✅ 回复完成', sessionTitleFor(sid));
+        _tailNotifMc=mc;
+      }
+    }catch(e){ /* transient; next tick retries */ }
+    finally{ _tailBusy=false; }
+    return;
+  }
   _tailBusy=true;
   const sid=currentSid, epoch=viewEpoch, agent=currentAgent;
   try{
@@ -2807,8 +2868,12 @@ async function attachStream(jobId, epoch, restoreUser=false){
       tailResyncAfterStream(sid);   // live-tail: skip rows this stream already painted
       flushQueue();   // ui-polish-20261117d: auto-send anything queued for this session
     }
-    if(isCurrentRun)
-      flashTitle(done?'✅ 回复完成':'⏹ 运行结束');
+    if(isCurrentRun){
+      const endLabel = done ? '✅ 回复完成' : '⏹ 运行结束';
+      flashTitle(endLabel);
+      // desktop notification for a backgrounded tab (opt-in checkbox + permission)
+      notifyDone(endLabel, sessionTitleFor(sid) || clipText(streamText.replace(/\s+/g,' ').trim(), 90));
+    }
   }
 }
 
