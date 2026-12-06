@@ -355,6 +355,53 @@ def _current_endpoint_provider(catalog):
     return ""
 
 
+# ---------- default-model write path (model-default-20261206) ----------
+# POST /local/model-default sets the gateway's GLOBAL default model by writing
+# ~/.hermes/config.yaml through `hermes config set` — the supported write path
+# (schema validation, config backup, managed-config gate); serve.py never
+# hand-edits the YAML. The gateway's load_config() caches on the file's
+# mtime/size signature and _create_agent re-resolves model.default per agent
+# build, so the new default lands on the NEXT turn without a gateway restart.
+# The requested model must exist in the live /api/model/options catalog:
+# unknown ids fail closed with 400, so a typo can never brick the default.
+
+_HERMES_BIN: str | None = None
+
+
+def _hermes_config_set(key: str, value: str) -> tuple[bool, str]:
+    """Run `hermes config set <key> <value>`; return (ok, combined output tail)."""
+    global _HERMES_BIN
+    if _HERMES_BIN is None:
+        import shutil
+        _HERMES_BIN = shutil.which("hermes") or ""
+    if not _HERMES_BIN:
+        return False, "hermes CLI not found on PATH"
+    import subprocess
+    try:
+        p = subprocess.run([_HERMES_BIN, "config", "set", key, value],
+                           capture_output=True, text=True, timeout=30)
+    except Exception as e:
+        return False, f"hermes config set failed: {e}"
+    out = ((p.stdout or "") + "\n" + (p.stderr or "")).strip()
+    return p.returncode == 0, out[-600:]
+
+
+def _config_provider_context_length(provider_slug: str):
+    """Read providers.<slug>.context_length from ~/.hermes/config.yaml (or None)."""
+    cfg_path = os.path.expanduser("~/.hermes/config.yaml")
+    try:
+        import yaml
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f)
+        providers = cfg.get("providers") if isinstance(cfg, dict) else None
+        entry = providers.get(provider_slug) if isinstance(providers, dict) else None
+        if isinstance(entry, dict) and entry.get("context_length") is not None:
+            return int(entry["context_length"])
+    except Exception:
+        pass
+    return None
+
+
 def _probe_model_context(agent_id: str, provider_slug: str, model: str):
     """Return (context_length, source, provider) for a catalog model.
 
@@ -1064,6 +1111,78 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         with Handler._CTX_CACHE_LOCK:
             Handler._CTX_CACHE[key] = {"ts": now, "ok": ok, "body": body}
         return self._json(200 if ok else 404, body)
+
+    # ---------- set global default model (model-default-20261206) ----------
+    # POST /local/model-default {"model":"...","provider":"...","agent":"..."}
+    # Writes model.default (plus model.provider when the provider changes) via
+    # `hermes config set`, then re-syncs providers.<slug>.context_length from a
+    # live probe so the compression threshold follows the new engine's window.
+    def _model_default_route(self):
+        if not self._require_auth():
+            return
+        try:
+            data = self._json_body()
+        except Exception:
+            return self._json(400, {"error": "invalid JSON body"})
+        agent_id = str(data.get("agent") or "default").strip() or "default"
+        model = str(data.get("model") or "").strip()
+        provider = str(data.get("provider") or "").strip()
+        if not model or len(model) > 200:
+            return self._json(400, {"error": "model 参数必填（≤200 字符）"})
+        try:
+            _agent(agent_id)
+        except ValueError:
+            return self._json(404, {"error": "Unknown Agent"})
+        # Fail closed: the model must be in the live gateway catalog.
+        try:
+            with _backend_request("/api/model/options", agent_id=agent_id, timeout=15) as resp:
+                catalog = json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            return self._json(502, {"error": "model catalog unavailable", "detail": str(e)})
+        if not isinstance(catalog, dict):
+            return self._json(502, {"error": "unexpected catalog payload"})
+        prov_slug = provider or _resolve_provider_for_model(catalog, model)
+        listed = False
+        provs = catalog.get("providers")
+        for p in provs if isinstance(provs, list) else []:
+            if isinstance(p, dict) and (p.get("slug") or "") == prov_slug:
+                listed = model in (p.get("models") or [])
+                break
+        if not prov_slug or not listed:
+            return self._json(400, {"error": "模型不在当前网关目录中（先点 ⟳ 刷新）",
+                                    "model": model, "provider": prov_slug})
+        prev_model = str(catalog.get("model") or "")
+        prev_provider = str(catalog.get("provider") or "")
+        notes = []
+        if provider and provider != prev_provider:
+            ok, out = _hermes_config_set("model.provider", provider)
+            if not ok:
+                return self._json(500, {"error": "写入 model.provider 失败", "detail": out})
+            notes.append("provider: %s → %s" % (prev_provider or "-", provider))
+        ok, out = _hermes_config_set("model.default", model)
+        if not ok:
+            return self._json(500, {"error": "写入 model.default 失败", "detail": out})
+        # Keep providers.<slug>.context_length honest for the new default:
+        # entry-level context_length backs EVERY model of the provider entry,
+        # so a stale value mis-places the compression threshold (400s from the
+        # engine before Hermes compacts). Only rewrite when the probe wins and
+        # the value actually differs.
+        n, source, resolved = _probe_model_context(agent_id, prov_slug, model)
+        cur_ctx = _config_provider_context_length(prov_slug)
+        if n and cur_ctx is not None and n != cur_ctx:
+            ok, out = _hermes_config_set("providers.%s.context_length" % prov_slug, str(n))
+            if ok:
+                notes.append("context_length: %s → %s（实测）" % (cur_ctx, n))
+            else:
+                notes.append("context_length 更新失败，请手动核对：%s" % out)
+        elif n and cur_ctx is None:
+            notes.append("context_length 未设置，实测 %s（Hermes 自动探测）" % n)
+        with Handler._MODEL_CACHE_LOCK:
+            Handler._MODEL_CACHE.pop(agent_id, None)
+        return self._json(200, {"ok": True, "model": model, "provider": prov_slug,
+                                "previous": {"model": prev_model, "provider": prev_provider},
+                                "context_length": n, "context_source": source,
+                                "notes": notes})
 
     # ---------- durable streams ----------
     def _stream_routes(self, method: str):
@@ -2064,6 +2183,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._file_check()
         if p == "/local/session-link":
             return self._session_link_routes("POST")
+        if p == "/local/model-default":
+            return self._model_default_route()
         if p.startswith("/api/"):
             return self._proxy_api("POST")
         self._json(404, {"error": "not found"})

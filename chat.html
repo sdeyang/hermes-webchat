@@ -558,6 +558,8 @@
         <option value="">默认</option>
       </select>
       <button id="modelRefresh" class="ghost" type="button" title="刷新模型列表" style="padding:2px 7px;font-size:11px">⟳</button>
+      <!-- model-default-20261206: 把选中模型写入 Hermes 全局默认（POST /local/model-default） -->
+      <button id="modelSetDefault" class="ghost" type="button" disabled title="把左侧选中的模型设为 Hermes 全局默认（写入 config.yaml，对所有新对话立即生效）" style="padding:2px 7px;font-size:11px">设为默认</button>
     </label>
     <button id="logout" class="ghost" style="display:none">退出</button>
   </div>

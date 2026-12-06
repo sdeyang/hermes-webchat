@@ -62,6 +62,11 @@ function currentEffort(){ return reasoningEl.value || ''; }
 // (the persisted lock is read back even when the body carries no model).
 const modelSelEl = document.getElementById('modelSel');
 const modelRefreshEl = document.getElementById('modelRefresh');
+// model-default-20261206: "设为默认" writes the picked model into the gateway's
+// GLOBAL default (serve.py POST /local/model-default -> hermes config set).
+// The dropdown itself stays session-scoped; this button is the only path that
+// touches model.default, and it is enabled only with an explicit selection.
+const modelSetDefaultEl = document.getElementById('modelSetDefault');
 const modelBadgeEl = document.getElementById('modelBadge');
 let modelCatalog = { model:'', provider:'', providers:[] };
 let _modelChoiceLocked = false;   // user picked a model this page visit: never auto-echo over it
@@ -78,6 +83,8 @@ function updateModelBadge(){
   if (!modelBadgeEl) return;
   const c = currentModelChoice();
   modelBadgeEl.textContent = c ? (c.model.length > 18 ? c.model.slice(0,17)+'…' : c.model) : '';
+  // "设为默认" is only meaningful with an explicit dropdown selection.
+  if (modelSetDefaultEl && !modelSetDefaultEl._busy) modelSetDefaultEl.disabled = !(c && c.model);
   const gear = document.getElementById('settingsToggle');
   if (gear){
     let t = '设置 · 思考强度：' + EFFORT_NAMES[currentEffort()];
@@ -221,6 +228,30 @@ if (modelRefreshEl){
     await loadModels({refresh:true, silent:false});
     modelRefreshEl.disabled = false; modelRefreshEl.textContent = '⟳';
     if (currentSid) echoSessionModel(currentSid);
+  };
+}
+// model-default-20261206: write the picked model as the gateway's GLOBAL
+// default. Confirmation carries old→new so the blast radius is visible before
+// the write. Sessions with their own model lock are unaffected by this change.
+if (modelSetDefaultEl){
+  modelSetDefaultEl.onclick = async () => {
+    const c = currentModelChoice();
+    if (!c || !c.model) return;
+    const cur = modelCatalog.model || '(未知)';
+    if (c.model === cur && !confirm('「' + c.model + '」已是当前默认，仍要写入一次（并重新探测上下文窗口）吗？')) return;
+    if (!confirm('把 Hermes 全局默认模型从「' + cur + '」改为「' + c.model + '」？\n写入 config.yaml，对所有平台的后续对话立即生效（已锁定模型的会话不受影响）。')) return;
+    modelSetDefaultEl._busy = true; modelSetDefaultEl.disabled = true; modelSetDefaultEl.textContent = '设置中…';
+    try{
+      const d = await api('/local/model-default', {method:'POST',
+        body: JSON.stringify({model: c.model, provider: c.provider || '', agent: currentAgent})});
+      let note = '✓ 默认模型：' + (d.previous && d.previous.model ? d.previous.model + ' → ' : '') + d.model;
+      if (d.context_length) note += ' · 窗口 ' + d.context_length;
+      for (const t of (d.notes || [])) note += ' · ' + t;
+      addNote(note);
+      await loadModels({refresh:true});
+      if (currentSid) echoSessionModel(currentSid);
+    }catch(e){ addNote('✗ 设置默认模型失败：' + e.message); }
+    finally{ modelSetDefaultEl._busy = false; modelSetDefaultEl.textContent = '设为默认'; updateModelBadge(); }
   };
 }
 
