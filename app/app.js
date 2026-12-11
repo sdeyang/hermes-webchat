@@ -184,7 +184,9 @@ function ctxMaxKeyFor(provider, model){
 async function refreshCtxMaxFor(provider, model, {force=false}={}){
   const key = ctxMaxKeyFor(provider, model);
   if (!key) return;
-  if (!force && CTX_MODEL_MAX[key]) { _ctxMaxKey = key; return; }   // already known
+  // ctxmax-ttl-20261212: only a FRESH entry short-circuits; a stale one falls
+  // through to re-probe (the old value keeps painting until the probe lands).
+  if (!force && ctxMaxFresh(CTX_MODEL_MAX[key])) { _ctxMaxKey = key; return; }
   if (_ctxMaxInFlight.has(key)) return;
   _ctxMaxInFlight.add(key);
   try{
@@ -193,7 +195,7 @@ async function refreshCtxMaxFor(provider, model, {force=false}={}){
     const n = d && Number(d.context_length);
     if (n > 0){
       const realKey = (d.provider && d.provider !== provider) ? (d.provider + '::' + model) : key;
-      CTX_MODEL_MAX[realKey] = n; saveCtxModelMax();
+      CTX_MODEL_MAX[realKey] = {v:n, t:Date.now()}; saveCtxModelMax();
       // Adopt only when this probe's model IS the effective one (a background
       // probe for the default model must not override a user's pick).
       const cur = effectiveModelChoice();
@@ -209,9 +211,11 @@ function syncCtxMaxToModel(){
   const c = effectiveModelChoice();
   if (!c) return;
   const key = ctxMaxKeyFor(c.provider, c.model);
-  if (key && CTX_MODEL_MAX[key]){
+  if (key && ctxMaxVal(CTX_MODEL_MAX[key]) > 0){
     if (_ctxMaxKey !== key){ _ctxMaxKey = key; renderCtx(); }
-    return;
+    // ctxmax-ttl-20261212: fresh → done; stale → fall through and re-probe
+    // (the stale value already painted above keeps the ring honest meanwhile).
+    if (ctxMaxFresh(CTX_MODEL_MAX[key])) return;
   }
   refreshCtxMaxFor(c.provider, c.model);
 }
@@ -264,9 +268,29 @@ const CTX_MAX_DEFAULT = Number(localStorage.getItem('hermes_ctx_max') || 262144)
 // probe (which asks the model's own OpenAI-compatible endpoint). Keyed by
 // 'provider::model'; survives reloads so the ring denominator is right on the
 // very first paint after a restart.
-const CTX_MODEL_MAX = (()=>{ try{ const o=JSON.parse(localStorage.getItem('hermes_ctx_model_max')||'{}'); return (o && typeof o==='object' && !Array.isArray(o))?o:{}; }catch(e){ return {}; } })();
+// ctxmax-ttl-20261212: entries are {v: tokens, t: probe-time-ms} and expire
+// after CTX_MAX_TTL — the engine's --max-context can change between runs, and
+// a never-expiring cache pinned the ring to a stale window (1M shown after a
+// 524288 relaunch). TTL is deliberately > the gateway's 10-min probe cache so
+// an expired re-probe always reads the engine fresh. Legacy plain-number
+// entries migrate to t:0 (stale) so the first sync re-probes them; stale
+// entries keep painting their old value while the re-probe is in flight.
+const CTX_MAX_TTL = 15 * 60 * 1000;
+const CTX_MODEL_MAX = (()=>{ try{
+  const o=JSON.parse(localStorage.getItem('hermes_ctx_model_max')||'{}');
+  if (!o || typeof o!=='object' || Array.isArray(o)) return {};
+  for (const k of Object.keys(o)){
+    const e=o[k];
+    if (typeof e==='number') o[k]={v:e, t:0};                      // legacy → stale, re-probe
+    else if (!e || typeof e!=='object' || !(e.v>0)) delete o[k];   // garbage → drop
+    else if (typeof e.t!=='number') e.t=0;
+  }
+  return o;
+}catch(e){ return {}; } })();
 let _ctxMaxKey = '';   // 'provider::model' the current override belongs to
 function saveCtxModelMax(){ try{ localStorage.setItem('hermes_ctx_model_max', JSON.stringify(CTX_MODEL_MAX)); }catch(e){} }
+function ctxMaxFresh(e){ return !!(e && e.v>0 && (Date.now()-(e.t||0)) < CTX_MAX_TTL); }
+function ctxMaxVal(e){ return (e && typeof e==='object') ? e.v : (typeof e==='number' ? e : 0); }
 const ctxMeter = document.getElementById('ctxmeter');
 const ctxRingFg = document.getElementById('ctxringfg');
 const CTX_RING_C = 75.4; // 2π·r, r=12 — must match stroke-dasharray in the SVG
@@ -321,8 +345,8 @@ function contextUsed(){
   return Math.max(0, ctxState.promptTokens + (ctxState.outputTokens||0));
 }
 function effectiveCtxMax(){
-  const o = _ctxMaxKey ? CTX_MODEL_MAX[_ctxMaxKey] : null;
-  return (o && o > 0) ? o : CTX_MAX_DEFAULT;
+  const v = ctxMaxVal(_ctxMaxKey ? CTX_MODEL_MAX[_ctxMaxKey] : null);   // ctxmax-ttl-20261212: {v,t} or legacy number
+  return (v > 0) ? v : CTX_MAX_DEFAULT;
 }
 function saveCtxState(){
   if (!currentSid) return;
