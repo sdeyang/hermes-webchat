@@ -1590,25 +1590,81 @@ let _tailSuppressUntil = 0; // after a stream this tab painted itself, the DB ma
 function dayKeyOf(ts){ if(!ts)return ''; const d=new Date(ts*1000); return d.getFullYear()+'-'+d.getMonth()+'-'+d.getDate(); }
 let _lastDayKey = '';    // day divider state of the CURRENT view (tail appends)
 function tailBaseline(rows){ _tailMaxId = (rows && rows.length) ? (Number(rows[rows.length-1].id)||0) : 0; _tailMc = null; _tailNotifMc = null; _lastDayKey = ''; }
-// After a stream this tab watched ends, the persisted rows match the bubbles
-// already on screen — re-baseline WITHOUT appending (no duplicate bubbles).
-function tailResyncAfterStream(sid){
+// After a stream this tab watched ends, reconcile the open view against the
+// DB. The streamed bubbles are ephemeral and the run may have kept writing
+// rows AFTER this page stopped listening (SSE-EOF "已同步" race, a cut-short
+// stream, or a gateway restart mid-turn). The old code re-baselined _tailMaxId
+// to the DB max WITHOUT rendering, so any row the view never painted was
+// skipped forever — the "回复没上屏" bug. Now: compare, fill the gap, and only
+// baseline past rows that are actually on screen.
+// ctx: {streamText, terminal, tailMaxAtStart, assistantEl, userEl}
+function tailResyncAfterStream(sid, ctx){
   if(!sid) return;
+  ctx=ctx||{};
+  const epoch=viewEpoch;
   _tailBusy=true;
-  _tailSuppressUntil=Date.now()+15000;   // the just-painted rows may not be in the DB yet
-  const apply=(r)=>{ if(r && sid===currentSid){ _tailMaxId=(Number(r.rows[r.rows.length-1]&&r.rows[r.rows.length-1].id)||0); _tailMc=null; _tailNotifMc=null; } };
-  syncSessionCache(sid,false).then(apply).catch(()=>{
-    setTimeout(()=>{ syncSessionCache(sid,false).then(apply).catch(()=>{
-      // double failure: never append blindly (that would duplicate this
-      // turn's own rows); suppress the tail until the session is reopened
-      if(sid===currentSid){ _tailMc=null; _tailMaxId=Number.MAX_SAFE_INTEGER; }
-    }).finally(()=>{ _tailBusy=false; }); }, 2000);
-  }).catch(()=>{ _tailBusy=false; });
-  // the assistant row may still be settling in the DB when the stream ends;
-  // re-apply once more before the suppression window closes so _tailMaxId
-  // doesn't freeze on the user row (that would duplicate the assistant row
-  // on the NEXT external turn).
-  setTimeout(()=>{ syncSessionCache(sid,false).then(apply).catch(()=>{}); }, 6000);
+  _tailSuppressUntil=Date.now()+15000;   // DB writes may still be settling
+  const done=(maxId)=>{ if(sid===currentSid&&epoch===viewEpoch){ _tailMaxId=maxId; _tailMc=null; _tailNotifMc=null; } _tailBusy=false; };
+  const blind=()=>{   // last resort: old re-baseline; never append blindly
+    syncSessionCache(sid,false).then(r=>{
+      done(r&&r.rows&&r.rows.length?(Number(r.rows[r.rows.length-1].id)||0):0);
+    }).catch(()=>{ if(sid===currentSid&&epoch===viewEpoch){ _tailMc=null; _tailMaxId=Number.MAX_SAFE_INTEGER; } _tailBusy=false; });
+  };
+  syncSessionCache(sid,false).then(async r=>{
+    if(sid!==currentSid||epoch!==viewEpoch){ _tailBusy=false; return; }
+    const rows=(r&&r.rows)||[];
+    if(!rows.length){ blind(); return; }
+    const dbMax=Number(rows[rows.length-1].id)||0;
+    let lastA=null;   // newest assistant row with real content = this turn's reply
+    for(let i=rows.length-1;i>=0;i--){ const m=rows[i]; if(m.role==='assistant'&&String(m.content||'').trim()){ lastA=m; break; } }
+    const lastAId=lastA?(Number(lastA.id)||0):0;
+    const norm=s=>String(s||'').replace(/\s+/g,' ').trim();
+    const viewLen=norm(ctx.streamText).length, dbLen=lastA?norm(lastA.content).length:0;
+    const renderAfter=async(baselineId)=>{
+      const fresh=rows.filter(x=>(Number(x.id)||0)>baselineId);
+      if(fresh.length){
+        const stick=atBottom();
+        await paintTailRows(sid,fresh,epoch);
+        if(stick&&sid===currentSid&&epoch===viewEpoch) chat.scrollTop=chat.scrollHeight;
+        // advance the baseline PAST the rows just painted, else the next tail
+        // poll re-renders them (duplicate bubbles) once the count moves again
+        done(Number(fresh[fresh.length-1].id)||baselineId);
+      }else{
+        done(baselineId);
+      }
+    };
+    if(ctx.terminal==='completed'){
+      // run.completed reached this page: every delta was delivered, the bubble
+      // is whole. Baseline to the reply row so anything appended AFTER it (an
+      // external turn) still reaches the screen.
+      await renderAfter(lastAId||dbMax);
+    }else if(ctx.terminal==='failed'||ctx.terminal==='cancelled'){
+      // explicit terminal event: the turn is over and the view shows the
+      // partial text + the ⚠/⏹ note. Nothing is missing — baseline to DB max.
+      done(dbMax);
+    }else{
+      // 'synced' / 'aborted' / unknown: no terminal event reached this page,
+      // so the run may have kept writing after the bubbles froze.
+      const startId=Number(ctx.tailMaxAtStart)||0;
+      const fresh=rows.filter(x=>(Number(x.id)||0)>startId);
+      if(dbLen>viewLen+20 && startId>0 && fresh.length){
+        // DB reply is fuller than the frozen bubble: rebuild the turn tail from
+        // the DB (authoritative reply + tool calls + reasoning) instead of
+        // leaving the partial bubble and skipping the missing rows.
+        try{ if(ctx.userEl&&ctx.userEl.parentElement) ctx.userEl.parentElement.remove(); }catch(e){}
+        try{ if(ctx.assistantEl&&ctx.assistantEl.parentElement) ctx.assistantEl.parentElement.remove(); }catch(e){}
+        const stick=atBottom();
+        await paintTailRows(sid,fresh,epoch);
+        if(stick&&sid===currentSid&&epoch===viewEpoch) chat.scrollTop=chat.scrollHeight;
+        done(dbMax);
+      }else{
+        // DB has no fuller reply (still settling, or the view already matches):
+        // keep the bubbles, baseline to DB max; the tail poll renders any row
+        // that lands afterwards.
+        done(dbMax);
+      }
+    }
+  }).catch(blind);
 }
 function rawContentOf(m){
   if(typeof m.content==='string') return m.content;
@@ -2821,10 +2877,12 @@ async function attachStream(jobId, epoch, restoreUser=false){
   aborter=new AbortController();
   const signal=aborter.signal;
   const sid=currentSid, agent=currentAgent;
+  const tailMaxAtStart=_tailMaxId;   // last DB row the view accounted for BEFORE this turn (reconcile anchor)
   chat.querySelector('.welcome')?.remove();
   const body=addMsg('assistant','',null,null,Date.now()/1000);
   const renderer=makeStreamRenderer(body), msgEl=body.parentElement;
   let streamText='', thinkTT=null, thinkBox=null, cursor=0, done=false, retries=0, insertedUser=false;
+  let insertedUserEl=null, terminalReason='', drained=false;
   // live tool-call ledger: one <details> on the .msg, one .tc-item per call, closed in order
   let liveTools=null, openTc=[];
   const toolNote=addNote('⏳ Agent 正在处理…');
@@ -2854,7 +2912,7 @@ async function attachStream(jobId, epoch, restoreUser=false){
             const text=cleanStoredUserText(String(j.text||''));
             const user=addMsg('user',md(text)||'（附件）',null,null,Date.now()/1000).parentElement;
             chat.insertBefore(user,msgEl);
-            insertedUser=true;
+            insertedUser=true; insertedUserEl=user;
           }else if(ev==='assistant.delta'&&j.delta){streamText+=j.delta;firstTok=true;addEstimatedOutput(j.delta);renderer.update(streamText);}
           else if(ev==='reasoning.delta'&&j.text){
             if(!thinkTT){const r=makeThinkBox(msgEl,'',true);thinkTT=r.tt;thinkBox=r.box;}
@@ -2878,12 +2936,15 @@ async function attachStream(jobId, epoch, restoreUser=false){
           }else if(ev==='assistant.commentary'&&j.text){
             if(!j.already_streamed){streamText+=j.text+'\n';addEstimatedOutput(j.text+'\n');renderer.update(streamText);}
           }else if(ev==='run.failed' || ev==='gateway.interrupted'){
+            terminalReason='failed';
             renderer.update(streamText,true);
             appendRunNote(body,'⚠ '+(j.error||'生成中断'));
             setStatus('已中断');done=true;
           }else if(ev==='run.cancelled'){
+            terminalReason='cancelled';
             renderer.update(streamText,true);appendRunNote(body,'⏹ 已停止');setStatus('已停止');done=true;
           }else if(ev==='run.completed'){
+            terminalReason='completed';
             renderer.update(streamText,true);
             setModelBadgeForRun(j.runtime);   // effective provider/model from the run
             if(j.runtime&&j.runtime.model&&sid)_storedModel.set(sid,j.runtime.model);
@@ -2899,7 +2960,15 @@ async function attachStream(jobId, epoch, restoreUser=false){
         // A finished event log ends normally. An unexpected network EOF is safe to retry.
         if(!done){
           const state=await api('/local/streams/active?agent='+encodeURIComponent(agent)+'&sid='+encodeURIComponent(sid));
-          if(!state.job){done=true;setStatus('已同步');}
+          if(!state.job){
+            // The job is no longer active, but this page's cursor may be BEHIND
+            // its event log (the job finished between our last event fetch and
+            // this check). Do ONE more replay pass from the cursor so the tail
+            // events (run.completed + any late deltas) are not missed; only
+            // conclude "已同步" after that drain comes back without a terminal.
+            if(!drained){ drained=true; }
+            else { terminalReason='synced'; done=true; setStatus('已同步'); }
+          }
         }
         retries=0;
       }catch(e){
@@ -2920,7 +2989,7 @@ async function attachStream(jobId, epoch, restoreUser=false){
     if(isCurrentRun){
       renderer.update(streamText,true);toolNote.remove();
       detachStream();refreshContextUsage({silent:true});loadSessions();
-      tailResyncAfterStream(sid);   // live-tail: skip rows this stream already painted
+      tailResyncAfterStream(sid, {streamText, terminal:terminalReason, tailMaxAtStart, assistantEl:msgEl, userEl:insertedUserEl});   // reconcile the view against the DB (fills rows the stream never painted)
       flushQueue();   // ui-polish-20261117d: auto-send anything queued for this session
     }
     if(isCurrentRun){
