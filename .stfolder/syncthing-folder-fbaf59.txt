@@ -1,5 +1,0 @@
-# This directory is a Syncthing folder marker.
-# Do not delete.
-
-folderID: hwchat-6m4xt
-created: 2026-11-15T23:56:09+08:00

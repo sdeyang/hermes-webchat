@@ -1,0 +1,10 @@
+.localdata/
+uploads/
+.stversions/
+.stignore
+.gitignore
+*.bak-*
+*.log
+__pycache__/
+*.sqlite3*
+.stfolder/
