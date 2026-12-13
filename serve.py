@@ -2184,9 +2184,24 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             _agent(agent_id)
         except ValueError:
             return self._json(404, {"error": "Unknown Agent"})
-        payload = {"choice": choice}
-        if request_id:
-            payload["request_id"] = request_id
+        if not request_id or len(request_id) > 256:
+            return self._json(400, {"error": "request_id 参数必填"})
+        # The gateway authority layer rejects any body whose keys are not
+        # exactly {request_id, execution_generation, choice} (400
+        # invalid_params). The generation is opaque to the browser, so fetch
+        # it server-side from the run projection before responding.
+        try:
+            with _backend_request("/v1/runs/" + urllib.parse.quote(run_id, safe=""),
+                                  method="GET", agent_id=agent_id, timeout=15) as resp:
+                proj = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code == 409:
+                return self._json(409, {"error": "该审批已过期（可能已在其他端处理）"})
+            return self._json(e.code, {"error": "run 投影获取失败"})
+        except Exception as e:
+            return self._json(502, {"error": "approval respond unavailable", "detail": str(e)})
+        payload = {"choice": choice, "request_id": request_id,
+                   "execution_generation": proj.get("execution_generation")}
         body = json.dumps(payload).encode("utf-8")
         url_path = "/v1/runs/" + urllib.parse.quote(run_id, safe="") + "/approval"
         try:

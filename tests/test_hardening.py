@@ -31,6 +31,13 @@ class Agent(http.server.BaseHTTPRequestHandler):
     approvals = []  # (path, body) for POST /v1/runs/{id}/approval
 
     def do_GET(self):
+        # run projection: the approval proxy reads execution_generation here
+        if self.path.startswith('/v1/runs/'):
+            if 'gone' in self.path:
+                return self._send(409, {'error': {'message': 'stale_generation',
+                                                  'code': 'stale_generation'}})
+            return self._send(200, {'status': 'waiting_for_approval',
+                                    'execution_generation': 7})
         payload = json.dumps({'data': []}).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
@@ -51,12 +58,17 @@ class Agent(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get('Content-Length', '0') or '0')
         raw = self.rfile.read(length) if length else b''
         if self.path.startswith('/v1/runs/') and self.path.endswith('/approval'):
-            # stand-in for the gateway approval bridge (#58856)
+            # stand-in for the gateway approval bridge (#58856). The authority
+            # layer rejects any body whose keys are not exactly
+            # {request_id, execution_generation, choice}.
             try:
                 body = json.loads(raw.decode() or '{}')
             except Exception:
                 body = {}
             Agent.approvals.append((self.path, body))
+            if set(body) != {'request_id', 'execution_generation', 'choice'}:
+                return self._send(400, {'error': {'message': 'invalid_params',
+                                                  'code': 'invalid_params'}})
             if 'gone' in self.path:
                 return self._send(409, {'error': {'message': 'Run has no pending approval',
                                                   'code': 'approval_not_pending'}})
@@ -441,16 +453,26 @@ class HardeningTests(unittest.TestCase):
             self.fail('expected 400')
         except urllib.error.HTTPError as e:
             self.assertEqual(e.code, 400)
-        # valid → proxied to the upstream approval bridge with the exact body
+        # missing request_id → 400 (authority layer demands the exact key set)
+        try:
+            self.request('/local/approval/respond', 'POST',
+                         {'run_id': 'run-1', 'choice': 'once'})
+            self.fail('expected 400')
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 400)
+        # valid → proxy reads the run projection, then posts the exact
+        # 3-field body the gateway authority layer requires
         d = self.request('/local/approval/respond', 'POST',
                          {'run_id': 'run-42', 'choice': 'session', 'request_id': 'req-7'})
         self.assertEqual(d['resolved'], 1)
         path, body = Agent.approvals[-1]
         self.assertEqual(path, '/v1/runs/run-42/approval')
-        self.assertEqual(body, {'choice': 'session', 'request_id': 'req-7'})
+        self.assertEqual(body, {'choice': 'session', 'request_id': 'req-7',
+                                'execution_generation': 7})
         # upstream 409 (approval already settled) passes through to the page
         try:
-            self.request('/local/approval/respond', 'POST', {'run_id': 'run-gone', 'choice': 'once'})
+            self.request('/local/approval/respond', 'POST',
+                         {'run_id': 'run-gone', 'choice': 'once', 'request_id': 'req-9'})
             self.fail('expected 409')
         except urllib.error.HTTPError as e:
             self.assertEqual(e.code, 409)
