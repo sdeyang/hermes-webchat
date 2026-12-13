@@ -1,8 +1,70 @@
 # Hermes-WebChat
 
-[Hermes Agent](https://hermes-agent.nousresearch.com) 的本地安全 Web 聊天网关：单页前端 + Python 网关，浏览器不持有 API 密钥。
+A local, secure web-chat gateway for [Hermes Agent](https://hermes-agent.nousresearch.com): a single-page frontend plus a Python gateway. The browser never holds the API key.
 
-> A local, secure web-chat gateway for Hermes Agent: a single-page frontend plus a Python gateway. The browser never holds the API key.
+## Architecture
+
+```text
+Browser / Android WebView
+        │  HttpOnly cookie
+        ▼
+serve.py local gateway :8688
+        │  API_SERVER_KEY (in-process only)
+        ▼
+Hermes API :8642
+```
+
+The browser only talks to the local gateway: the gateway injects the API key server-side, and the key never leaves the process. Web login uses a separate access key (auto-generated at `.localdata/access_key`, mode 0600, on first start), independent from the Hermes API key.
+
+## Features
+
+- **Security**: cookie login (HttpOnly + HMAC-signed, 30 days), per-IP exponential backoff on failed logins, CSP `script-src 'self'`, fail-closed routing, file downloads via path allowlist + 180-second signed URLs
+- **Sessions**: server-side history (survives refresh), group cards / pinning / renaming / deletion, full-database full-text search (including sessions from Telegram / desktop / cron and other entry points), session sub-links (standalone URL deep links), IndexedDB message cache for instant open
+- **Streaming**: durable streams (persisted to SQLite; auto-resume after refresh / close / network drop), stop = real interruption (upstream `/stop`), queueing while generating, auto-compaction at ≥88% context
+- **Rich rendering**: Markdown, KaTeX math, highlight.js code highlighting, collapsible thinking / tool-call blocks, image paste & drag-and-drop upload, cross-device image display, date separators
+- **Models**: model dropdown (auto-probes the model's real context window and syncs the ring meter), set as global default, reasoning-effort control
+- **UX**: light/dark themes, keyboard shortcuts (Ctrl+K search / Ctrl+F in-session search / ? help), desktop notification on completion, Markdown export, lightbox, per-session drafts & ↑/↓ input history, resizable / hideable sidebar
+
+## File structure
+
+```text
+serve.py                 Local gateway: auth / attachments / API proxy / download tickets / search / model catalog (~2250 lines)
+durable_streams.py       Durable stream job store (SQLite jobs + events, resume after disconnect)
+chat.html                Page shell (HTML + CSS, ~670 lines)
+app/app.js               All frontend logic (~3560 lines)
+app/boot.js              Pre-first-paint script (theme / sidebar width anti-flicker)
+cleanup_old_sessions.py  Old-session cleanup (dry-run by default, --execute to delete)
+tests/                   pytest suite (gateway behavior + security hardening)
+vendor/                  Self-hosted KaTeX & highlight.js (no external CDN dependency)
+```
+
+## Quick start
+
+```bash
+# Optional: set the web access key (auto-generated to .localdata/access_key if unset)
+export HERMES_WEB_ACCESS_KEY='a long passphrase different from API_SERVER_KEY'
+
+python3 serve.py
+# Open http://127.0.0.1:8688/chat/
+```
+
+Configurable options (`HERMES_WEB_BIND` / `HERMES_WEB_PORT` / `HERMES_API_BASE`, etc.), HTTPS / reverse-proxy / LAN deployment: see [README-SECURE-LOCAL.md](README-SECURE-LOCAL.md). Multi-agent & durable-stream mechanics: see [README-MULTI-AGENT-STREAM.md](README-MULTI-AGENT-STREAM.md).
+
+## Tests
+
+```bash
+uv run --no-project --with pytest python3 -m pytest tests/ -q
+```
+
+## License
+
+See [LICENSE](LICENSE): free for personal, non-commercial use; **commercial use requires prior authorization**. This is a source-available license, not an OSI-approved open-source license.
+
+---
+
+# 中文
+
+[Hermes Agent](https://hermes-agent.nousresearch.com) 的本地安全 Web 聊天网关：单页前端 + Python 网关，浏览器不持有 API 密钥。
 
 ## 架构
 
@@ -16,7 +78,7 @@ serve.py 本机网关 :8688
 Hermes API :8642
 ```
 
-浏览器只与本机网关通信：网关在服务端注入 API 密钥，密钥永不出进程；网页登录使用独立的访问口令（首次启动自动生成到 `.localdata/access_key`，0600），与 Hermes API Key 互相独立。
+浏览器只与本机网关通信：网关在服务端注入 API 密钥，密钥永不出进程。网页登录使用独立的访问口令（首次启动自动生成到 `.localdata/access_key`，权限 0600），与 Hermes API Key 互相独立。
 
 ## 功能
 
@@ -50,7 +112,7 @@ python3 serve.py
 # 打开 http://127.0.0.1:8688/chat/
 ```
 
-可配置项（`HERMES_WEB_BIND` / `HERMES_WEB_PORT` / `HERMES_API_BASE` 等）与 HTTPS / 反向代理 / 局域网部署详见 [README-SECURE-LOCAL.md](README-SECURE-LOCAL.md)；多 Agent 与持久流机制详见 [README-MULTI-AGENT-STREAM.md](README-MULTI-AGENT-STREAM.md)。
+可配置项（`HERMES_WEB_BIND` / `HERMES_WEB_PORT` / `HERMES_API_BASE` 等）、HTTPS / 反向代理 / 局域网部署详见 [README-SECURE-LOCAL.md](README-SECURE-LOCAL.md)；多 Agent 与持久流机制详见 [README-MULTI-AGENT-STREAM.md](README-MULTI-AGENT-STREAM.md)。
 
 ## 测试
 
@@ -60,4 +122,4 @@ uv run --no-project --with pytest python3 -m pytest tests/ -q
 
 ## 许可
 
-见 [LICENSE](LICENSE)：个人非商业使用免费；**商业使用须事先取得授权**。
+见 [LICENSE](LICENSE)：个人非商业使用免费；**商业使用须事先取得授权**。本许可为 source-available（源码可见），非 OSI 认证的开源许可。
