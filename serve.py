@@ -2159,6 +2159,56 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._serve_chat_page()
         return self._json(404, {"error": "not found"})
 
+    # POST /local/approval/respond {run_id, choice, request_id?, agent?}
+    # Proxies the webchat approve/deny tap to the gateway's session-stream
+    # approval bridge POST /v1/runs/{run_id}/approval (#58856). The API key
+    # stays server-side; the browser only ever sees this cookie-gated route.
+    # Upstream 4xx/5xx (e.g. 409 approval_not_pending) is passed through so the
+    # page can tell the user the prompt already expired.
+    def _approval_respond_route(self):
+        if not self._require_auth():
+            return
+        try:
+            data = self._json_body()
+        except Exception:
+            return self._json(400, {"error": "invalid JSON body"})
+        run_id = str(data.get("run_id") or "").strip()
+        choice = str(data.get("choice") or "").strip()
+        request_id = str(data.get("request_id") or "").strip()
+        agent_id = str(data.get("agent") or "default").strip() or "default"
+        if not run_id or len(run_id) > 256:
+            return self._json(400, {"error": "run_id 参数必填"})
+        if choice not in ("once", "session", "always", "deny"):
+            return self._json(400, {"error": "choice 必须是 once/session/always/deny"})
+        try:
+            _agent(agent_id)
+        except ValueError:
+            return self._json(404, {"error": "Unknown Agent"})
+        payload = {"choice": choice}
+        if request_id:
+            payload["request_id"] = request_id
+        body = json.dumps(payload).encode("utf-8")
+        url_path = "/v1/runs/" + urllib.parse.quote(run_id, safe="") + "/approval"
+        try:
+            with _backend_request(url_path, method="POST", body=body,
+                                  content_type="application/json", agent_id=agent_id,
+                                  timeout=30) as resp:
+                raw = resp.read().decode("utf-8")
+                status = resp.status
+        except urllib.error.HTTPError as e:
+            try:
+                detail = e.read().decode("utf-8")
+            except Exception:
+                detail = str(e)
+            return self._json(e.code, {"error": "approval respond failed", "detail": detail})
+        except Exception as e:
+            return self._json(502, {"error": "approval respond unavailable", "detail": str(e)})
+        try:
+            out = json.loads(raw) if raw else {}
+        except Exception:
+            out = {"raw": raw}
+        return self._json(status, out)
+
     def do_POST(self):
         p = urllib.parse.urlsplit(self.path).path
         if p == "/auth/login":
@@ -2185,6 +2235,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._session_link_routes("POST")
         if p == "/local/model-default":
             return self._model_default_route()
+        if p == "/local/approval/respond":
+            return self._approval_respond_route()
         if p.startswith("/api/"):
             return self._proxy_api("POST")
         self._json(404, {"error": "not found"})
