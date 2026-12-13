@@ -28,6 +28,7 @@ def port():
 class Agent(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     created = 0
+    approvals = []  # (path, body) for POST /v1/runs/{id}/approval
 
     def do_GET(self):
         payload = json.dumps({'data': []}).encode()
@@ -37,17 +38,33 @@ class Agent(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
-    def do_POST(self):
-        # stand-in for POST /api/sessions: hand back a fresh session id
-        length = int(self.headers.get('Content-Length', '0') or '0')
-        self.rfile.read(length) if length else b''
-        Agent.created += 1
-        payload = json.dumps({'session': {'id': f'sess-created-{Agent.created}'}}).encode()
-        self.send_response(201)
+    def _send(self, status, obj):
+        payload = json.dumps(obj).encode()
+        self.send_response(status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
+
+    def do_POST(self):
+        # stand-in for POST /api/sessions: hand back a fresh session id
+        length = int(self.headers.get('Content-Length', '0') or '0')
+        raw = self.rfile.read(length) if length else b''
+        if self.path.startswith('/v1/runs/') and self.path.endswith('/approval'):
+            # stand-in for the gateway approval bridge (#58856)
+            try:
+                body = json.loads(raw.decode() or '{}')
+            except Exception:
+                body = {}
+            Agent.approvals.append((self.path, body))
+            if 'gone' in self.path:
+                return self._send(409, {'error': {'message': 'Run has no pending approval',
+                                                  'code': 'approval_not_pending'}})
+            return self._send(200, {'object': 'hermes.run.approval_response',
+                                    'run_id': self.path.split('/')[3],
+                                    'choice': body.get('choice'), 'resolved': 1})
+        Agent.created += 1
+        return self._send(201, {'session': {'id': f'sess-created-{Agent.created}'}})
 
     def log_message(self, *args):
         pass
@@ -399,6 +416,44 @@ class HardeningTests(unittest.TestCase):
         self.assertGreaterEqual(second, 0.9)  # exponential: ~1s
         ok = self.request('/auth/login', 'POST', {'key': 'testing-password'})
         self.assertTrue(ok['ok'])
+
+    # ---------- approval respond proxy ----------
+    def test_approval_respond_proxy(self):
+        # anonymous → 401 (cookie-gated route, API key stays server-side)
+        anon = urllib.request.build_opener()
+        try:
+            anon.open(urllib.request.Request(
+                f'http://127.0.0.1:{self.port}/local/approval/respond', method='POST',
+                data=json.dumps({'run_id': 'run-1', 'choice': 'once'}).encode(),
+                headers={'Content-Type': 'application/json'}), timeout=10)
+            self.fail('expected 401')
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 401)
+        # missing run_id → 400
+        try:
+            self.request('/local/approval/respond', 'POST', {'choice': 'once'})
+            self.fail('expected 400')
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 400)
+        # invalid choice → 400
+        try:
+            self.request('/local/approval/respond', 'POST', {'run_id': 'run-1', 'choice': 'yolo'})
+            self.fail('expected 400')
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 400)
+        # valid → proxied to the upstream approval bridge with the exact body
+        d = self.request('/local/approval/respond', 'POST',
+                         {'run_id': 'run-42', 'choice': 'session', 'request_id': 'req-7'})
+        self.assertEqual(d['resolved'], 1)
+        path, body = Agent.approvals[-1]
+        self.assertEqual(path, '/v1/runs/run-42/approval')
+        self.assertEqual(body, {'choice': 'session', 'request_id': 'req-7'})
+        # upstream 409 (approval already settled) passes through to the page
+        try:
+            self.request('/local/approval/respond', 'POST', {'run_id': 'run-gone', 'choice': 'once'})
+            self.fail('expected 409')
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 409)
 
 
 if __name__ == '__main__':

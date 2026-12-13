@@ -1342,6 +1342,66 @@ function makeThinkBox(msgEl, initialText='', startCollapsed=false){
   return {box, tt};
 }
 
+// ---- approval cards (dangerous-command consent on the session stream) ----
+// The gateway emits approval.request on the session SSE (payload: run_id, request_id,
+// command, description, choices[]). A tap POSTs /local/approval/respond, which proxies
+// POST /v1/runs/{run_id}/approval. This stream path has NO approval.settled event, so
+// cards self-settle: the tap itself, a 409 (answered elsewhere), or the next tool/
+// terminal event (e.g. the user answered via Telegram /approve).
+const APPR_LABELS = {once:'允许一次', session:'本会话允许', always:'总是允许', deny:'拒绝'};
+function makeApprovalCard(msgEl, j, onSettle){
+  const card = document.createElement('div'); card.className = 'apprcard';
+  const head = document.createElement('div'); head.className = 'appr-head';
+  head.textContent = '⚠️ 需要审批：' + (j.tool_name || '危险命令');
+  card.appendChild(head);
+  const desc = String(j.description || '');
+  if (desc) { const d = document.createElement('div'); d.className = 'appr-desc'; d.textContent = desc; card.appendChild(d); }
+  const cmd = String(j.command || '');
+  if (cmd) { const pre = document.createElement('pre'); pre.className = 'appr-cmd'; pre.textContent = cmd; card.appendChild(pre); }
+  const btns = document.createElement('div'); btns.className = 'appr-btns';
+  const state = document.createElement('div'); state.className = 'appr-state';
+  const choices = (Array.isArray(j.choices) && j.choices.length) ? j.choices : ['once','deny'];
+  let settled = false;
+  const settle = (label) => {
+    if (settled) return;
+    settled = true;
+    card.classList.add('appr-settled');
+    btns.querySelectorAll('button').forEach(b => { b.disabled = true; });
+    state.textContent = label;
+    if (onSettle) onSettle();
+  };
+  for (const c of choices) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'appr-btn' + (c === 'deny' ? ' danger' : ' primary');
+    b.textContent = APPR_LABELS[c] || c;
+    b.onclick = async () => {
+      btns.querySelectorAll('button').forEach(x => { x.disabled = true; });
+      state.textContent = '提交中…';
+      try {
+        const r = await fetch('/local/approval/respond', {method:'POST', credentials:'same-origin',
+          headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({run_id: j.run_id, choice: c, request_id: j.request_id || '', agent: currentAgent})});
+        if (r.status === 409) { settle('该审批已过期（可能已在其他端处理）'); return; }
+        if (!r.ok) {
+          let detail = ''; try { detail = (await r.json()).error || ''; } catch(e){}
+          state.textContent = '提交失败：' + (detail || ('HTTP ' + r.status));
+          btns.querySelectorAll('button').forEach(x => { x.disabled = false; });
+          return;
+        }
+        settle('已选择：' + (APPR_LABELS[c] || c));
+      } catch (e) {
+        state.textContent = '提交失败：' + e.message;
+        btns.querySelectorAll('button').forEach(x => { x.disabled = false; });
+      }
+    };
+    btns.appendChild(b);
+  }
+  card.appendChild(btns); card.appendChild(state);
+  msgEl.appendChild(card);
+  return {card, settle};
+}
+
 // Fetch the genuine reasoning for this turn from /messages (the live _thinking SSE
 // delta is a content preview due to a server-side bug, so we can't trust it).
 // Only fills the box when there is real reasoning content; leaves "思考中…" if the
@@ -2885,6 +2945,9 @@ async function attachStream(jobId, epoch, restoreUser=false){
   let insertedUserEl=null, terminalReason='', drained=false;
   // live tool-call ledger: one <details> on the .msg, one .tc-item per call, closed in order
   let liveTools=null, openTc=[];
+  // pending approval cards for THIS stream run (replay-safe: rebuilt per attachStream)
+  let apprCards=[];
+  const settleAppr = (label) => { for(const a of apprCards) a.settle(label); apprCards=[]; };
   const toolNote=addNote('⏳ Agent 正在处理…');
   // ui-polish-20261117: big self-hosted contexts can prefill for minutes; show
   // an elapsed clock until the first token so the page doesn't look frozen.
@@ -2933,18 +2996,31 @@ async function attachStream(jobId, epoch, restoreUser=false){
             const headEl=t&&t.el.querySelector('.tc-head');
             if(headEl)headEl.textContent=(ev==='tool.failed'?'❌ ':'✅ ')+(j.tool_name||'工具');
             if(t)t.head='done';
+            // the agent thread blocks while an approval is pending; any tool settling
+            // means the prompt was resolved (our tap — idempotent — or another surface)
+            settleAppr('已在其他端处理');
+          }else if(ev==='approval.request'){
+            apprCards.push(makeApprovalCard(msgEl, j, ()=>{
+              if(toolNote.textContent==='⚠️ 等待你的审批')toolNote.textContent='⏳ Agent 正在处理…';
+            }));
+            toolNote.textContent='⚠️ 等待你的审批';
+            setStatus('等待审批…');
+            if(atBottom()) chat.scrollTop=chat.scrollHeight;
           }else if(ev==='assistant.commentary'&&j.text){
             if(!j.already_streamed){streamText+=j.text+'\n';addEstimatedOutput(j.text+'\n');renderer.update(streamText);}
           }else if(ev==='run.failed' || ev==='gateway.interrupted'){
             terminalReason='failed';
+            settleAppr('审批已过期');
             renderer.update(streamText,true);
             appendRunNote(body,'⚠ '+(j.error||'生成中断'));
             setStatus('已中断');done=true;
           }else if(ev==='run.cancelled'){
             terminalReason='cancelled';
+            settleAppr('审批已过期');
             renderer.update(streamText,true);appendRunNote(body,'⏹ 已停止');setStatus('已停止');done=true;
           }else if(ev==='run.completed'){
             terminalReason='completed';
+            settleAppr('审批已过期');
             renderer.update(streamText,true);
             setModelBadgeForRun(j.runtime);   // effective provider/model from the run
             if(j.runtime&&j.runtime.model&&sid)_storedModel.set(sid,j.runtime.model);
