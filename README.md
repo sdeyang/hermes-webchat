@@ -56,6 +56,17 @@ Configurable options (`HERMES_WEB_BIND` / `HERMES_WEB_PORT` / `HERMES_API_BASE`,
 uv run --no-project --with pytest python3 -m pytest tests/ -q
 ```
 
+## Dual-machine dev sync (主机 + 笔记本)
+
+GitHub `main` is the single source of truth. Both machines (Netink-HostCenter and wj15-arch) develop as equals: **pull before starting work, commit + push when done.** Code is no longer synced via Syncthing; runtime data (`uploads/`, `.localdata/`, logs) stays machine-local.
+
+```bash
+./sync.sh pull                # before work
+./sync.sh push "fix: ..."     # after work (stages all, commits, pushes)
+```
+
+After `git pull` on a machine running the gateway, restart the service to load new code (e.g. `systemctl --user restart hermes-webchat.service` on the host).
+
 ## License
 
 See [LICENSE](LICENSE): free for personal, non-commercial use; **commercial use requires prior authorization**. This is a source-available license, not an OSI-approved open-source license.
@@ -119,6 +130,17 @@ python3 serve.py
 ```bash
 uv run --no-project --with pytest python3 -m pytest tests/ -q
 ```
+
+## 双机开发同步（主机 + 笔记本）
+
+GitHub `main` 是唯一事实源。两台机器（Netink-HostCenter 与 wj15-arch）对等开发：**动手前先拉取，改完即提交推送。** 代码不再走 Syncthing；运行时数据（`uploads/`、`.localdata/`、日志）各机本地自留。
+
+```bash
+./sync.sh pull                # 开发前
+./sync.sh push "fix: ..."     # 开发后（暂存全部改动、提交并推送）
+```
+
+在跑网关的机器上 `git pull` 之后，需重启服务加载新代码（主机：`systemctl --user restart hermes-webchat.service`）。
 
 ## 许可
 
