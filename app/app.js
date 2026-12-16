@@ -1915,11 +1915,14 @@ function pruneHistoryIntoWindow(items){
   for (const sid of Array.from(_historyItems.keys())) if (inw.has(sid)) _historyItems.delete(sid);
   return _historyItems.size;
 }
-// Silent cron ledger ticks (monitor jobs leave one cron_suppressed 0-message
-// session per tick as scheduler bookkeeping) are not conversations — hide them
-// from every list. Cron runs that actually reported (message_count > 0) stay.
+// hide-cron-sessions-20261216 (user directive: 还是会冒出很多有内容的对话):
+// ALL source=cron sessions are scheduler bookkeeping, not conversations —
+// silent cron_suppressed ticks AND cron_complete runs (hub-sync-audit every
+// ~30min, hub-host-daily, Daily Memory Maintenance) are hidden from every
+// list. Their reports reach the user via the Telegram delivery itself; the
+// sidebar is only for conversations.
 function visibleSessions(items){
-  return items.filter(s => !(s.source === 'cron' && (s.message_count||0) === 0));
+  return items.filter(s => s.source !== 'cron');
 }
 async function loadSessions(){
   const agent = currentAgent;
@@ -2205,15 +2208,18 @@ function renderSearchResults(){
   if (!searchQuery) { renderSessionList(_lastSessionItems); return; }
   const ql = searchQuery.toLowerCase();
   const localMatch = s => ((s.title || s.preview || '') + ' ' + s.id).toLowerCase().includes(ql);
+  // hide-cron-sessions-20261216: cron runs are hidden from the sidebar, so
+  // keep the search view consistent — drop source=cron hits before counting.
+  const shown = (serverResults || []).filter(r => r.source !== 'cron');
   const note = document.createElement('div');
   note.className = 'snote';
   if (serverResults === null) note.textContent = '🔍 搜索「' + searchQuery + '」…';
-  else if (serverResults.length) note.textContent = '🔍 「' + searchQuery + '」：' + serverResults.length + ' 个会话命中（全库，含桌面/Telegram 会话）';
+  else if (shown.length) note.textContent = '🔍 「' + searchQuery + '」：' + shown.length + ' 个会话命中（全库，含桌面/Telegram 会话）';
   else note.textContent = '🔍 「' + searchQuery + '」没有命中';
   slist.appendChild(note);
   const seen = new Set();
   if (serverResults) {
-    for (const r of serverResults) {
+    for (const r of shown) {
       seen.add(r.id);
       const el = document.createElement('div');
       el.className = 'sitem sres' + (r.id === currentSid ? ' active' : '');
