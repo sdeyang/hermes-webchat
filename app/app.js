@@ -1606,7 +1606,7 @@ async function pollSessionList(){
     const agent = currentAgent;
     const d = await api('/api/sessions');
     if (agent !== currentAgent) return;
-    const items = sortSessions(d.data||[]).slice(0, SIDEBAR_MAX_SESSIONS);
+    const items = visibleSessions(sortSessions(d.data||[])).slice(0, SIDEBAR_MAX_SESSIONS);
     const histSizeBefore = _historyItems.size;
     const changed = items.length !== _lastSessionItems.length
       || items.some((s,i) => { const o=_lastSessionItems[i]; return !o || o.id!==s.id || (o.message_count||0)!==(s.message_count||0); });
@@ -1915,6 +1915,12 @@ function pruneHistoryIntoWindow(items){
   for (const sid of Array.from(_historyItems.keys())) if (inw.has(sid)) _historyItems.delete(sid);
   return _historyItems.size;
 }
+// Silent cron ledger ticks (monitor jobs leave one cron_suppressed 0-message
+// session per tick as scheduler bookkeeping) are not conversations — hide them
+// from every list. Cron runs that actually reported (message_count > 0) stay.
+function visibleSessions(items){
+  return items.filter(s => !(s.source === 'cron' && (s.message_count||0) === 0));
+}
 async function loadSessions(){
   const agent = currentAgent;
   try {
@@ -1922,7 +1928,7 @@ async function loadSessions(){
     if (agent !== currentAgent) return;
     // Sidebar shows the newest 50 only, pinned first (the API back-fills pins
     // past the window, so the returned page can exceed 50 — truncate after sorting).
-    const items = sortSessions(results[0].data||[]).slice(0, SIDEBAR_MAX_SESSIONS);
+    const items = visibleSessions(sortSessions(results[0].data||[])).slice(0, SIDEBAR_MAX_SESSIONS);
     _lastSessionItems = items;
     pruneHistoryIntoWindow(items);
     if (searchQuery) renderSearchResults();   // keep search view authoritative over the list
