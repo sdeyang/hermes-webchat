@@ -79,6 +79,28 @@ def logf(line):
         lf.write(line + "\n")
 
 
+def vacuum_streams():
+    """Deleting sessions leaves the durable stream ledger full of free pages
+    (observed 2026-12-20: 982M file holding 45M of data). VACUUM after every
+    EXECUTE run keeps it proportional; integrity is checked first."""
+    import sqlite3
+    db = os.path.join(LOCAL_DATA, "streams.sqlite3")
+    if not os.path.isfile(db):
+        return
+    try:
+        con = sqlite3.connect(db)
+        if con.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            logf("  VACUUM skipped: integrity_check failed")
+            con.close()
+            return
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        con.execute("VACUUM")
+        con.close()
+        logf(f"  VACUUM streams.sqlite3 -> {os.path.getsize(db)} bytes")
+    except Exception as e:
+        logf(f"  VACUUM failed: {e}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--execute", action="store_true", help="actually delete (default dry-run)")
@@ -196,7 +218,8 @@ def main():
             dropped_links += 1
         if dropped_links:
             save_json(links_db_path, links_db)
-    logf(f"  => sessions deleted={ok} failed={fail} group_assign_dropped={dropped_assign} session_links_dropped={dropped_links}\n")
+    logf(f"  => sessions deleted={ok} failed={fail} group_assign_dropped={dropped_assign} session_links_dropped={dropped_links}")
+    vacuum_streams()
 
 
 if __name__ == "__main__":
