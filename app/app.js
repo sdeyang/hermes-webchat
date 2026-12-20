@@ -700,7 +700,7 @@ function extractFilePaths(text){
   // match — but a label colon (MEDIA:/home/…) legitimately precedes one. Allow
   // a match to start after a colon only when that colon is NOT part of "://"
   // (otherwise "MEDIA:/home/x.tar.gz" truncates to the last /-delimited part).
-  const re = new RegExp('(?:(?<![\\w:/])|(?<=:)(?!\\/\\/))((?:~|/)[\\w.\\-~/\\u4e00-\\u9fff]*\\.(?:' + FILE_EXT + '))(?![\\w/])', 'gi');
+  const re = new RegExp('(?:(?<![\\w:/])|(?<=:)(?!\\/\\/))((?:~|/)[\\w.+\\-~/\\u4e00-\\u9fff]*\\.(?:' + FILE_EXT + '))(?![\\w/])', 'gi');
   const seen = new Set(), out = [];
   let m;
   while ((m = re.exec(text))) {
