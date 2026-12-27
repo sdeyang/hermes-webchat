@@ -309,7 +309,16 @@ const ctxState = {
   exactOutput: false,
   directTotal: null,
   backendPromptMarker: null,
+  cumPromptBase: null,      // ctxfix-20261227: cumulative prompt total seen last
+  cumCallsBase: null,       // ctxfix-20261227: api_call_count seen with it
 };
+// ctxfix-20261227: fallback for the system-prompt overhead when no backend
+// usage has been observed yet. The real prompt always carries the full
+// system prompt (measured ~22.5k tokens on this gateway); the old 512 base
+// made a fresh session paint ≈776. This is only an estimate (≈ prefix) —
+// the cumulative-delta logic in applyUsage replaces it with the exact last
+// prompt size as soon as the backend counters move.
+const CTX_SYSTEM_EST = 22000;
 let ctxPollTimer = null;
 let ctxPollBusy = false;
 let ctxSaveTimer = null;
@@ -351,6 +360,7 @@ function effectiveCtxMax(){
 function saveCtxState(){
   if (!currentSid) return;
   const payload = {
+    v: 2, // ctxfix-20261227: pre-fix caches held 512-base estimates (e.g. ≈776)
     promptTokens:ctxState.promptTokens, outputTokens:ctxState.outputTokens,
     maxTokens:ctxState.maxTokens, exactPrompt:ctxState.exactPrompt,
     exactOutput:ctxState.exactOutput, directTotal:ctxState.directTotal, ctxMaxKey:_ctxMaxKey
@@ -369,12 +379,14 @@ function restoreCtxState(sid){
     const raw=localStorage.getItem('hermes_ctx_state_' + cacheScope(sid));
     if (raw) {
       const v=JSON.parse(raw);
+      if (v.v !== 2) return false; // ctxfix-20261227: drop stale pre-fix estimates
       ctxState.promptTokens=num(v.promptTokens); ctxState.outputTokens=num(v.outputTokens)||0;
       let _m=num(v.maxTokens); if(_m===240000)_m=null; // migrate away the old 240k default
       ctxState.maxTokens=_m||effectiveCtxMax(); ctxState.exactPrompt=!!v.exactPrompt;
       ctxState.exactOutput=!!v.exactOutput; ctxState.directTotal=num(v.directTotal);
       _ctxMaxKey = (typeof v.ctxMaxKey==='string' && v.ctxMaxKey) ? v.ctxMaxKey : '';
       ctxState.backendPromptMarker=ctxState.exactPrompt ? ctxState.promptTokens : null;
+      ctxState.cumPromptBase=null; ctxState.cumCallsBase=null; // re-baseline from next poll
       renderCtx(); return true;
     }
   } catch(e){}
@@ -389,7 +401,7 @@ function restoreCtxState(sid){
 function resetCtx(){
   ctxState.promptTokens=null; ctxState.outputTokens=0; ctxState.maxTokens=effectiveCtxMax();
   ctxState.exactPrompt=false; ctxState.exactOutput=false; ctxState.directTotal=null;
-  ctxState.backendPromptMarker=null; renderCtx();
+  ctxState.backendPromptMarker=null; ctxState.cumPromptBase=null; ctxState.cumCallsBase=null; renderCtx();
 }
 function renderCtx(){
   const used=contextUsed();
@@ -445,6 +457,32 @@ function applyUsage(src, {allowSamePrompt=true}={}){
   if (prompt != null && (allowSamePrompt || ctxState.backendPromptMarker == null || prompt !== ctxState.backendPromptMarker)) {
     ctxState.promptTokens=prompt; ctxState.exactPrompt=true; ctxState.backendPromptMarker=prompt;
   }
+  // ctxfix-20261227: the live backend never sends last_input_tokens — session
+  // detail only carries CUMULATIVE input_tokens + cache_read/write_tokens +
+  // api_call_count. The delta between two samples is the prompt size of the
+  // call(s) since the last sample: exact when exactly one call landed,
+  // an average (marked ≈) when a tool loop landed several. This is what
+  // replaces the old 512-base estimate that painted ≈776.
+  if (prompt == null && num(src && src.input_tokens) != null && ('cache_read_tokens' in src || 'cache_write_tokens' in src)) {
+    // cache_* presence marks a session-detail sample; run.completed's bare
+    // {input_tokens, output_tokens} lacks them and must not feed the delta.
+    const cumTotal = num(src.input_tokens) + (num(src.cache_read_tokens) || 0) + (num(src.cache_write_tokens) || 0);
+    const calls = num(src.api_call_count);
+    if (ctxState.cumPromptBase == null) {
+      ctxState.cumPromptBase = cumTotal; ctxState.cumCallsBase = calls;
+      if (calls === 1) { ctxState.promptTokens = cumTotal; ctxState.exactPrompt = true; ctxState.directTotal = cumTotal; }
+    } else if (cumTotal > ctxState.cumPromptBase) {
+      const delta = cumTotal - ctxState.cumPromptBase;
+      const dCalls = (calls != null && ctxState.cumCallsBase != null) ? calls - ctxState.cumCallsBase : 1;
+      if (dCalls === 1) {
+        ctxState.promptTokens = delta; ctxState.exactPrompt = true; ctxState.directTotal = delta;
+      } else if (dCalls > 1) {
+        ctxState.promptTokens = Math.round(delta / dCalls); ctxState.exactPrompt = false;
+        ctxState.directTotal = null; // average estimate, not an exact last prompt
+      }
+      ctxState.cumPromptBase = cumTotal; if (calls != null) ctxState.cumCallsBase = calls;
+    }
+  }
   if (out != null) { ctxState.outputTokens=out; ctxState.exactOutput=true; }
   renderCtx();
   return {max,direct,prompt,out};
@@ -479,7 +517,7 @@ function beginEstimatedTurn(userText, imageCount=0){
   // Base = previous known context, or a conservative system-prompt overhead when
   // the baseline is unknown (new session / no cached estimate). Keeps the meter
   // at an ≈ value instead of stuck on "上下文统计中…" forever.
-  const base = prev != null ? prev : 512;
+  const base = prev != null ? prev : CTX_SYSTEM_EST; // ctxfix-20261227: was 512
   ctxState.promptTokens=Math.round(base + estimateTokens(userText) + imageCount*1024 + 16);
   ctxState.exactPrompt=false;
   ctxState.outputTokens=0; ctxState.exactOutput=false; ctxState.directTotal=null; ctxOutputEstimateWeight=0;
@@ -2705,7 +2743,7 @@ function renderLoadedRows(sid, rows, epoch){
       if(!alive())return;
       if(st&&st.compacted_from) addNote('🗜️ 此会话由 '+String(st.compacted_from).slice(0,12)+'… 的压缩摘要接力；摘要会在下一条真实消息中自动注入一次。');
       if(ctxState.promptTokens==null&&rows.length){
-        ctxState.promptTokens=Math.max(512,Math.round(estimateTokenWeight(rawRows.join('\n'))+512));
+        ctxState.promptTokens=Math.max(CTX_SYSTEM_EST,Math.round(estimateTokenWeight(rawRows.join('\n'))+CTX_SYSTEM_EST)); // ctxfix-20261227: rows exclude the system prompt
         ctxState.exactPrompt=false;
         renderCtx();
       }

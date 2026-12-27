@@ -810,6 +810,7 @@ def _usage_payload(obj: dict) -> dict:
         "context_used_tokens", "current_context_tokens", "context_window",
         "context_window_tokens", "max_context_tokens", "context_length",
         "model_context_window", "input_tokens", "output_tokens",
+        "cache_read_tokens", "cache_write_tokens", "api_call_count",  # ctxfix-20261227: cumulative-delta last-prompt derivation
     )
     return {k: src[k] for k in keys if k in src and src[k] is not None}
 
